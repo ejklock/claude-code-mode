@@ -78,9 +78,13 @@ const LINE_BREAKS = new RegExp('[\\r\\n\\u0085\\u2028\\u2029]')
 
 const MCP_TOOL_PREFIX = 'mcp__'
 
-/** A Bash command the permission rules would ask about often passes once written without `cd`, pipes or redirections. */
+/**
+ * A Bash command the permission rules would ask about often passes once written without `cd`, pipes or redirections.
+ * Git stays in the session's directory: no allow rule covers `git -C`, as a wildcard there would also match
+ * `git -C x -c core.fsmonitor=<program> status`, which runs a program.
+ */
 const BASH_REWRITE_HINT =
-  'It may also run inside codemode if rewritten with absolute paths and `git -C <dir>` instead of `cd <dir> &&`, as one command without pipes or redirections such as `2>&1`.'
+  "It may also run inside codemode if rewritten as one command without `cd <dir> &&`, pipes or redirections such as `2>&1`, with absolute paths, and with git run in the session's directory without `-C`."
 
 /**
  * What the model is told after a refused `ask`: the call did not run, and the same call made directly goes to the

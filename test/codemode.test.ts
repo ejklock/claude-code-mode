@@ -276,6 +276,7 @@ describe('a refused nested call', () => {
 describe('the engine verdict before a nested call', () => {
   const DENIED = 'Permission to use Bash with command echo denied has been denied.'
   const ASKED = "Claude requested permissions to write to /work/a.txt, but you haven't granted it yet."
+  const DIRECT = " It did not run. You may make the same call directly, outside codemode, where the session's permission mode decides it."
 
   test('a deny verdict answers the script with the tool and reason, never runs the tool, and the ledger lists it denied', async ($, on) => {
     const stand = standIn(on, {
@@ -296,7 +297,7 @@ describe('the engine verdict before a nested call', () => {
       verdict: () => ({ decision: 'ask', reason: ASKED }),
     })
     await callCodemode($)
-    expect(stand.posts[0]?.body).toEqual({ id: 1, ok: false, error: `Write: ${ASKED}` })
+    expect(stand.posts[0]?.body).toEqual({ id: 1, ok: false, error: `Write: ${ASKED}${DIRECT}` })
     expect(files.inputs).toEqual([])
   })
 
@@ -341,7 +342,7 @@ describe('the engine verdict before a nested call', () => {
       throw new Error('the engine is gone')
     })
     expect(answers[0]?.ok).toBe(false)
-    expect(String(answers[0]?.error)).toMatch(/^Bash: .*check.*the engine is gone/)
+    expect(answers[0]?.error).toBe('Bash: the permission check failed: the engine is gone')
     expect(ran).toEqual([])
   })
 
@@ -2039,6 +2040,9 @@ describe('the grace a run gives a nested call still running at its end', () => {
 
 describe('the question a nested call with an ask verdict raises', () => {
   const REASON = "Claude requested permissions to write to /work/a.txt, but you haven't granted it yet."
+  const DIRECT = " It did not run. You may make the same call directly, outside codemode, where the session's permission mode decides it."
+  const REWRITE =
+    ' It may also run inside codemode if rewritten with absolute paths and `git -C <dir>` instead of `cd <dir> &&`, as one command without pipes or redirections such as `2>&1`.'
   const writeInput = { file_path: '/work/a.txt', content: 'one' }
 
   type Step = string | { until: () => boolean } | { posts: number } | { asked: number }
@@ -2376,7 +2380,46 @@ describe('the question a nested call with an ask verdict raises', () => {
     const stand = askHost([listening, call(1, 'Write', writeInput), { posts: 1 }, done('caught')], askVerdict, undefined)
     await new CodemodeBridge(stand.host, 1_000).run('the script', 'run-1')
     expect(stand.ran).toEqual([])
-    expect(stand.posts[0]).toEqual({ id: 1, ok: false, error: `Write: ${REASON}` })
+    expect(stand.posts[0]).toEqual({ id: 1, ok: false, error: `Write: ${REASON}${DIRECT}` })
+  })
+
+  test('an ask verdict on Bash with no dialog says the call did not run and may be made directly, with no ToolSearch step', async () => {
+    const stand = askHost([listening, call(1, 'Bash', { command: 'cd /x && ls' }), { posts: 1 }, done('caught')], askVerdict, undefined)
+    await new CodemodeBridge(stand.host, 1_000).run('the script', 'run-1')
+    expect(stand.ran).toEqual([])
+    expect(stand.posts[0]).toEqual({ id: 1, ok: false, error: `Bash: ${REASON}${DIRECT}${REWRITE}` })
+    expect(String(stand.posts[0]?.error)).not.toContain('ToolSearch')
+  })
+
+  test('an ask verdict on Read with no dialog gets the direct-call hint and no Bash rewrite sentence', async () => {
+    const stand = askHost([listening, call(1, 'Read', { file_path: '/x' }), { posts: 1 }, done('caught')], askVerdict, undefined)
+    await new CodemodeBridge(stand.host, 1_000).run('the script', 'run-1')
+    expect(stand.ran).toEqual([])
+    expect(stand.posts[0]).toEqual({ id: 1, ok: false, error: `Read: ${REASON}${DIRECT}` })
+  })
+
+  test('an ask verdict on an MCP tool with no dialog first says to load its arguments with ToolSearch, then to call it directly', async () => {
+    const name = 'mcp__codegraph__codegraph_explore'
+    const stand = askHost([listening, call(1, name, { query: 'x' }), { posts: 1 }, done('caught')], askVerdict, undefined)
+    const host = { ...stand.host, listTools: async () => [{ name, description: '', mcp: true }] } as unknown as BridgeHost
+    await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
+    expect(stand.ran).toEqual([])
+    expect(stand.posts[0]).toEqual({
+      id: 1,
+      ok: false,
+      error: `${name}: ${REASON} It did not run. Load its arguments with ToolSearch \`select:${name}\`, then make the same call directly, outside codemode, where the session's permission mode decides it.`,
+    })
+  })
+
+  test('a user refusal and a dismissed dialog keep their own texts with no direct-call hint', async () => {
+    const refused = askHost([listening, call(1, 'Write', writeInput), { posts: 1 }, done('caught')], askVerdict, async () => 'Deny')
+    await new CodemodeBridge(refused.host, 1_000).run('the script', 'run-1')
+    expect(refused.posts[0]).toEqual({ id: 1, ok: false, error: 'Write: the user refused it' })
+    const dismissed = askHost([listening, call(1, 'Write', writeInput), { posts: 1 }, done('caught')], askVerdict, async () => {
+      throw new Error('closed')
+    })
+    await new CodemodeBridge(dismissed.host, 1_000).run('the script', 'run-1')
+    expect(dismissed.posts[0]).toEqual({ id: 1, ok: false, error: 'Write: not approved, the question was dismissed or no one could be asked' })
   })
 
   test('an approval that arrives after the script failed does not run the tool and the ledger never lists it done', async () => {
@@ -2439,6 +2482,7 @@ describe('the question a nested call with an ask verdict raises', () => {
 
 describe('the askDialog option, as the mod reads it', () => {
   const ASK_REASON = "Claude requested permissions to write to /work/a.txt, but you haven't granted it yet."
+  const DIRECT = " It did not run. You may make the same call directly, outside codemode, where the session's permission mode decides it."
 
   /**
    * Runs one script whose Write call has an ask verdict and returns what the script was answered. The engine here has
@@ -2466,7 +2510,7 @@ describe('the askDialog option, as the mod reads it', () => {
 
   test('an absent option opens no dialog and the ask verdict is refused with its reason', async ($, on) => {
     const answer = await answerToAsk($, on)
-    expect(answer).toEqual({ id: 1, ok: false, error: `Write: ${ASK_REASON}` })
+    expect(answer).toEqual({ id: 1, ok: false, error: `Write: ${ASK_REASON}${DIRECT}` })
   })
 
   const NOT_A_BOOLEAN: [string, Record<string, string | number>][] = [

@@ -9,6 +9,7 @@
 * [0012 — A codemode result over a size budget returns its head and tail to the model and keeps the whole output in a file](0012-a-codemode-result-over-a-size-budget-returns-its-head-and-tail-to-the-model-and-keeps-the-whole-output-in-a-file.md) - open
 * [0016 — The codemode tool declares the four MCP tool hints once the mods API takes them, and a check tells the day it does](0016-the-codemode-tool-declares-the-four-mcp-tool-hints-once-the-mods-api-takes-them-and-a-check-tells-the-day-it-does.md) - open
 * [0033 — The guideline steers inline Python and Node data scripts into JavaScript codemode, measured after 30 days](0033-the-guideline-steers-inline-python-and-node-data-scripts-into-javascript-codemode-measured-after-30-days.md) - open
+* [0034 — A PreToolUse hook's ask on a nested call is not enforced, so a codemode script runs what se-guard would ask about](0034-a-pretooluse-hook-s-ask-on-a-nested-call-is-not-enforced-so-a-codemode-script-runs-what-se-guard-would-ask-about.md) - open
 
 ## Closed
 
@@ -38,3 +39,4 @@
 * [0030 — The headless MCP checks judge the mod, not the model choices, and pass twice in a row](0030-the-headless-mcp-checks-judge-the-mod-not-the-model-choices-and-pass-twice-in-a-row.md) - closed
 * [0031 — On an ask verdict the bridge can ask the user once per nested call in an interactive session](0031-on-an-ask-verdict-the-bridge-can-ask-the-user-once-per-nested-call-in-an-interactive-session.md) - closed
 * [0032 — The installer offers allow rules for the tools codemode scripts call and merges them on an explicit yes](0032-the-installer-offers-allow-rules-for-the-tools-codemode-scripts-call-and-merges-them-on-an-explicit-yes.md) - closed
+* [0035 — A refused nested call tells the model how to make the same call directly, and a refused Bash call says how to rewrite it](0035-a-refused-nested-call-tells-the-model-how-to-make-the-same-call-directly-and-a-refused-bash-call-says-how-to-rewrite-it.md) - closed

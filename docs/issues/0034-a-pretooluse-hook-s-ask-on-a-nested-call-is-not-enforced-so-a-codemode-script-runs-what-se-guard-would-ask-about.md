@@ -2,7 +2,7 @@
 type: Issue
 title: A PreToolUse hook's ask on a nested call is not enforced, so a codemode script runs what se-guard would ask about
 description: A hook's ask on a nested call lets it run unasked (se-guard push to main ran); a hook block holds. Measure the hook input, then fix with the owner.
-status: open
+status: closed
 timestamp: 2026-11-29T04:42:33Z
 ---
 
@@ -56,3 +56,9 @@ Headless probe, 2026-11-29, same build, `--permission-mode default` and `auto`, 
 | JSON `allow` | ran | ran |
 
 The hook input of a nested call has the same keys and values as a direct one (`session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode`, `effort`, `hook_event_name`, `tool_name`, `tool_input`, `tool_use_id`), and the same environment, except `tool_use_id`: a nested call's starts with `toolu_plugin_`, a direct call's with `toolu_`. The prefix is observed, not declared: `PreToolUseHookInput.tool_use_id` is a plain `string` in the committed declarations, and it marks any plugin's `$.tool.call`, not only codemode's. The advisor's reading of the binary (an inference) is that `$.tool.call` turns an `ask` into `allow` with reason `plugin-origin: <plugin>` unless `hookServesModel` is set.
+
+Fixed on 2026-11-29 in two layers outside this repository, both proved from this session against a local bare remote whose `main` stayed at `3c7c095`:
+- Layer A, se-guard 0.15.0 (se-guard PRs #36 and #37, its issue 0036): a hook `ask` for a call whose `tool_use_id` starts with `toolu_plugin_` becomes `deny`. Headless, auto mode, allow rule `Bash(git *)`, the real se-guard hook (repro `$TMPDIR/cm-0034a`, session only): a nested `git push origin main` was refused with "Push to main/master rewrites the shared trunk — explicit approval required. A call run inside a plugin script cannot be approved: make the same call directly, outside the script, where it can be approved."
+- Layer B, se-configs PR #268 (its issue 0246): `Bash(git *)` narrowed so no rule covers push. In this session a nested `git -C <scratch>/work push origin main` was refused by the bridge with "This command requires approval".
+
+The mod changed no code for this issue, so C3 holds on the unchanged tree: at merge of this record, `npm test` 402 pass, `claude plugin test .` 276 pass, quality gate pass.

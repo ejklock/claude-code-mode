@@ -2042,7 +2042,7 @@ describe('the question a nested call with an ask verdict raises', () => {
   const REASON = "Claude requested permissions to write to /work/a.txt, but you haven't granted it yet."
   const DIRECT = " It did not run. You may make the same call directly, outside codemode, where the session's permission mode decides it."
   const REWRITE =
-    ' It may also run inside codemode if rewritten with absolute paths and `git -C <dir>` instead of `cd <dir> &&`, as one command without pipes or redirections such as `2>&1`.'
+    " It may also run inside codemode if rewritten as one command without `cd <dir> &&`, pipes or redirections such as `2>&1`, with absolute paths, and with git run in the session's directory without `-C`."
   const writeInput = { file_path: '/work/a.txt', content: 'one' }
 
   type Step = string | { until: () => boolean } | { posts: number } | { asked: number }

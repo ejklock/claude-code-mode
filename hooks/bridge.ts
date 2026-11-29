@@ -76,6 +76,22 @@ const ESCAPE_SEQUENCES = new RegExp(
 const CONTROL_CHARACTERS = new RegExp('[\\u0000-\\u001f\\u007f\\u0085\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]', 'g')
 const LINE_BREAKS = new RegExp('[\\r\\n\\u0085\\u2028\\u2029]')
 
+const MCP_TOOL_PREFIX = 'mcp__'
+
+/** A Bash command the permission rules would ask about often passes once written without `cd`, pipes or redirections. */
+const BASH_REWRITE_HINT =
+  'It may also run inside codemode if rewritten with absolute paths and `git -C <dir>` instead of `cd <dir> &&`, as one command without pipes or redirections such as `2>&1`.'
+
+/**
+ * What the model is told after a refused `ask`: the call did not run, and the same call made directly goes to the
+ * session's permission mode. An MCP tool's arguments must be loaded first, as they are not known outside codemode.
+ */
+function directCallHint(tool: string): string {
+  const load = tool.startsWith(MCP_TOOL_PREFIX) ? `Load its arguments with ToolSearch \`select:${tool}\`, then make` : 'You may make'
+  const direct = `It did not run. ${load} the same call directly, outside codemode, where the session's permission mode decides it.`
+  return tool === 'Bash' ? `${direct} ${BASH_REWRITE_HINT}` : direct
+}
+
 function cut(line: string, limit: number, mark = '…'): string {
   return line.length > limit ? `${line.slice(0, limit - mark.length)}${mark}` : line
 }
@@ -481,7 +497,8 @@ export class CodemodeBridge {
     }
     if (decision === 'allow') return { ok: true }
     reason ??= `the session's permission rules answer ${decision}`
-    if (decision !== 'ask' || this.host.ask === undefined) return { ok: false, reason: `${tool}: ${reason}` }
+    if (decision !== 'ask') return { ok: false, reason: `${tool}: ${reason}` }
+    if (this.host.ask === undefined) return { ok: false, reason: `${tool}: ${reason} ${directCallHint(tool)}` }
     const ask = this.host.ask
     let shown: string
     try {

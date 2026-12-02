@@ -2,7 +2,7 @@
 type: Issue
 title: The plugin nudges the model to codemode at session start and after a run of separate read-only calls
 description: A prompt.context fact at session start and a tool.call context fact after two separate read-only calls in one turn, both from the mod module.
-status: open
+status: closed
 timestamp: 2026-12-02T17:15:20Z
 ---
 
@@ -38,4 +38,10 @@ Excluded: blocking or rewriting any call; the codegraph nudges (se-configs and s
 - C2: tests run the binary on PostToolBatch inputs: one read → no fact; two reads → one fact; a third read in the same prompt → none; two reads in one step → one fact; a codemode call between → no fact; a write or a test run in the middle resets; a new prompt tells again; each loop counts its own run; a hostile session or agent id, a malformed input or another event answers nothing and writes nothing.
 - C3: unit tests pin the Bash classifier on each listed command, on quoted operators, and on each rule that makes a command not read-only.
 - C4: `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check`, `claude plugin validate .`, `claude plugin test .`, `npm test` and `npm run typecheck` pass; the latency per hook is recorded above.
-- C5: a headless run confirms that PostToolBatch does not list a codemode script's nested calls. Open until run.
+- C5: a headless run confirms that PostToolBatch does not list a codemode script's nested calls.
+
+### Outcome
+
+Shipped in 0.12.0 (#26, #27). The shim `codemode-nudge` answers SessionStart with the session fact and PostToolBatch with the run fact after two separate read-only calls in one prompt. Checks: `cargo test` 15 pass, `claude plugin test .` 276 pass, `npm test` 402 pass, typecheck, clippy and fmt clean. Latency on the development host, binary alone, 500 runs: SessionStart 1.58 ms, PostToolBatch 2.15 ms, against 1.32 ms for `/bin/true`.
+
+C5, headless `claude -p` run on 2026-12-02 with the plugin from this repository and a recording PostToolBatch hook: a codemode script that called `tools.Read` twice raised one batch listing only `mcp__codemode__codemode`; the two direct Read calls after it raised one batch each, and the second carried the run fact, which the model quoted back. The SessionStart fact appeared as a hook response. The state file ended at `2 1 <prompt_id>`.

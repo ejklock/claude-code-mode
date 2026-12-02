@@ -6,8 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "B=\"${CLAUDE_PLUGIN_ROOT}/shim/target/release/codemode-nudge\"; [ -x \"$B\" ] || exit 0; exec \"$B\"",
-            "timeout": 2
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/bin/codemode-nudge-shim\"",
+            "timeout": 5
           }
         ]
       }
@@ -17,8 +17,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "B=\"${CLAUDE_PLUGIN_ROOT}/shim/target/release/codemode-nudge\"; [ -x \"$B\" ] || exit 0; exec \"$B\"",
-            "timeout": 2
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/bin/codemode-nudge-shim\"",
+            "timeout": 5
           }
         ]
       }

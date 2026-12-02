@@ -9,6 +9,7 @@
 * [0012 — A codemode result over a size budget returns its head and tail to the model and keeps the whole output in a file](0012-a-codemode-result-over-a-size-budget-returns-its-head-and-tail-to-the-model-and-keeps-the-whole-output-in-a-file.md) - open
 * [0016 — The codemode tool declares the four MCP tool hints once the mods API takes them, and a check tells the day it does](0016-the-codemode-tool-declares-the-four-mcp-tool-hints-once-the-mods-api-takes-them-and-a-check-tells-the-day-it-does.md) - open
 * [0033 — The guideline steers inline Python and Node data scripts into JavaScript codemode, measured after 30 days](0033-the-guideline-steers-inline-python-and-node-data-scripts-into-javascript-codemode-measured-after-30-days.md) - open
+* [0037 — Release prebuilt codemode-nudge binaries and fetch the pinned one from a hook shim](0037-release-prebuilt-codemode-nudge-binaries-and-fetch-the-pinned-one-from-a-hook-shim.md) - open
 
 ## Closed
 

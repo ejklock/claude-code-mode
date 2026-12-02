@@ -93,7 +93,7 @@ sequenceDiagram
 
 - Claude Code with mods support (tested on 2.1.291 and 2.1.292; the mods API is early access).
 - Node.js 22.19 or newer on your `PATH` (tested on Node 26).
-- Optional: Rust (`cargo`) to build the nudge hooks in `shim/`: a fact at session start, and one after two separate read-only calls in a row, that the next batch belongs in one codemode script. Without it they stay off.
+- `bash` and `curl`, for the nudge hooks: a fact at session start, and one after two separate read-only calls in a row, that the next batch belongs in one codemode script. Their binary is downloaded from the pinned release the first time a hook runs and checked against its `.sha256`; on another platform, or with no network, they stay silent and codemode works as before.
 
 ## Install
 

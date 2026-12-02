@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Runs the codemode-nudge command hook (SessionStart, PostToolBatch).
+#
+# The pinned release binary answers. When it is not installed, the shim starts one background
+# install of the pinned release for the next call and exits 0 with no output: a nudge is never
+# worth blocking or failing a hook. A binary built from this checkout (shim/target/release) is
+# used when the pinned one is missing, for development and for install.sh with cargo.
+#
+# `codemode-nudge-shim install` installs in the foreground and exits 0 when the pinned binary
+# is in place, 1 otherwise.
+#
+# CODEMODE_NUDGE_RELEASE_URL replaces the download base (tests use a file:// directory).
+
+CODEMODE_NUDGE_VERSION="0.12.0"
+
+readonly base_url="${CODEMODE_NUDGE_RELEASE_URL:-https://github.com/ejklock/claude-code-mode/releases/download/v$CODEMODE_NUDGE_VERSION}"
+readonly install_dir="${XDG_DATA_HOME:-$HOME/.local/share}/codemode-nudge/$CODEMODE_NUDGE_VERSION"
+readonly binary="$install_dir/codemode-nudge"
+# Pure parameter expansion: no subshell on the hot path.
+script_dir="${BASH_SOURCE[0]%/*}"
+[[ "$script_dir" == "${BASH_SOURCE[0]}" ]] && script_dir="."
+readonly local_build="$script_dir/../shim/target/release/codemode-nudge"
+
+asset_name() {
+	case "$(uname -s)/$(uname -m)" in
+	Darwin/arm64 | Darwin/aarch64) printf 'codemode-nudge-aarch64-apple-darwin\n' ;;
+	Linux/x86_64 | Linux/amd64) printf 'codemode-nudge-x86_64-unknown-linux-gnu\n' ;;
+	Linux/aarch64 | Linux/arm64) printf 'codemode-nudge-aarch64-unknown-linux-gnu\n' ;;
+	*) return 1 ;;
+	esac
+}
+
+sha256_of() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	else
+		shasum -a 256 "$1" | awk '{print $1}'
+	fi
+}
+
+# Downloads the pinned asset and its .sha256 sidecar, checks the digest and the version the
+# binary reports, then renames it into place: a rename within one directory is atomic, so a
+# racing call never runs a half-written binary.
+install_pinned() {
+	local asset work digest candidate status=1
+	asset="$(asset_name)" || return 1
+	command -v curl >/dev/null 2>&1 || return 1
+	work="$(mktemp -d "${TMPDIR:-/tmp}/codemode-nudge-shim.XXXXXX")" || return 1
+	if curl -fsSL --max-time 60 -o "$work/$asset" "$base_url/$asset" </dev/null &&
+		curl -fsSL --max-time 30 -o "$work/$asset.sha256" "$base_url/$asset.sha256" </dev/null; then
+		digest="$(awk 'NR==1{print $1}' "$work/$asset.sha256")"
+		if [[ "$digest" =~ ^[0-9a-f]{64}$ && "$(sha256_of "$work/$asset")" == "$digest" ]]; then
+			chmod 755 "$work/$asset"
+			if [[ "$("$work/$asset" --version </dev/null 2>/dev/null)" == "$CODEMODE_NUDGE_VERSION" ]] &&
+				mkdir -p "$install_dir" &&
+				candidate="$(mktemp "$install_dir/.codemode-nudge.XXXXXX")"; then
+				if cp "$work/$asset" "$candidate" && chmod 755 "$candidate" && mv -f "$candidate" "$binary"; then
+					status=0
+				else
+					rm -f "$candidate"
+				fi
+			fi
+		fi
+	fi
+	rm -rf "$work"
+	return "$status"
+}
+
+# One background install at a time; a failed attempt is retried after ten minutes.
+install_in_background() {
+	local lock="$install_dir.lock"
+	mkdir -p "${install_dir%/*}" 2>/dev/null || return
+	if [[ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]]; then
+		rmdir "$lock" 2>/dev/null
+	fi
+	mkdir "$lock" 2>/dev/null || return
+	(install_pinned && rmdir "$lock") </dev/null >/dev/null 2>&1 &
+	disown 2>/dev/null
+}
+
+if [[ "${1:-}" == "install" ]]; then
+	[[ -f "$binary" && -x "$binary" ]] && exit 0
+	install_pinned
+	exit
+fi
+
+if [[ -f "$binary" && -x "$binary" ]]; then
+	exec "$binary"
+fi
+install_in_background
+if [[ -f "$local_build" && -x "$local_build" ]]; then
+	exec "$local_build"
+fi
+exit 0

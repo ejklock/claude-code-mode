@@ -75,6 +75,14 @@ if (hit && hit.installPath) process.stdout.write(hit.installPath);
 (cd "$INSTALL_PATH" && npm ci --omit=dev) ||
   fail "npm ci failed in '$INSTALL_PATH'. Run 'npm ci --omit=dev' there by hand."
 
+# The nudge hooks are a Rust binary; without cargo they stay off and codemode still works.
+if command -v cargo >/dev/null 2>&1; then
+  cargo build --release --quiet --manifest-path "$INSTALL_PATH/shim/Cargo.toml" ||
+    printf 'install.sh: the nudge hooks did not build; codemode works without them. Run cargo build --release in %s/shim to retry.\n' "$INSTALL_PATH" >&2
+else
+  printf 'install.sh: cargo not found, so the nudge hooks stay off; codemode works without them.\n' >&2
+fi
+
 SCOPE="$SCOPE" ALLOW_RULES="$ALLOW_RULES" node "$INSTALL_PATH/scripts/allow-rules.ts" ||
   printf 'install.sh: the allow rules were not added; the install itself is done. Rerun with ALLOW_RULES=print to see them.\n' >&2
 

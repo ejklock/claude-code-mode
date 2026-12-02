@@ -93,6 +93,7 @@ sequenceDiagram
 
 - Claude Code with mods support (tested on 2.1.291 and 2.1.292; the mods API is early access).
 - Node.js 22.19 or newer on your `PATH` (tested on Node 26).
+- Optional: Rust (`cargo`) to build the nudge hooks in `shim/`: a fact at session start, and one after two separate read-only calls in a row, that the next batch belongs in one codemode script. Without it they stay off.
 
 ## Install
 
@@ -214,6 +215,7 @@ claude plugin validate .   # manifest and hooks module
 claude plugin test .       # the mod's side, with a stand-in child
 npm test                   # the real child on a real socket, and invariants
 npm run typecheck
+cargo test --manifest-path shim/Cargo.toml   # the nudge hooks
 node scripts/e2e.ts        # headless end to end with claude -p (spends model tokens)
 node scripts/tasks-check.ts # whether the session declares the MCP tasks extension; run after a Claude Code upgrade (spends model tokens)
 sh scripts/install-check.sh # runs install.sh for real into a throwaway config (slow)

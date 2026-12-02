@@ -1,0 +1,17 @@
+[package]
+name = "codemode-nudge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Command hooks of the codemode plugin: the session fact and the run-of-reads fact."
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

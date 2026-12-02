@@ -2,7 +2,7 @@
 type: Issue
 title: Release prebuilt codemode-nudge binaries and fetch the pinned one from a hook shim
 description: The release ships codemode-nudge for three targets with sha256 sidecars; a bash hook shim installs the pinned binary once and stays silent when it cannot.
-status: open
+status: closed
 timestamp: 2026-12-02T17:53:19Z
 ---
 
@@ -32,3 +32,9 @@ Excluded: other platforms (the hooks stay silent there); a Node fallback (a miss
 - C3: a run with the real binary served from a local release and no cargo on PATH installs it and answers SessionStart and PostToolBatch.
 - C4: `npm test`, `npm run typecheck`, `claude plugin validate .`, `claude plugin test .`, `cargo test`, clippy, fmt and shellcheck pass.
 - C5: the first tagged release publishes six valid assets, and an installed plugin fetches its binary with no manual step.
+
+### Outcome
+
+Shipped in 0.13.0 (#29, #30). The tag's Release run built `codemode-nudge` for the three targets and published six assets after the verify job; the x86_64 asset matched its `.sha256` and reported `0.13.0`. Checks: `npm test` 414 pass, with the twelve shim and release-script cases run on `PATH=/usr/bin:/bin`; `claude plugin test .` 276 pass; `cargo test` 15 pass; typecheck, clippy, fmt and shellcheck clean. The bash shim adds about 2 to 7 ms per hook over the binary on the development host, a noisy measurement.
+
+C5, 2026-12-02: `bin/codemode-nudge-shim install` with no cargo on `PATH` downloaded and verified the binary from the published GitHub release, and the SessionStart hook answered through it. On the owner's host, `claude plugin marketplace update klock-tecnologia` then `claude plugin update codemode@klock-tecnologia` moved the installed plugin from 0.12.0 to 0.13.0; the installed shim, run with `PATH=/usr/bin:/bin`, fetched and verified the binary into `~/.local/share/codemode-nudge/`, and a SessionStart event through it answered the codemode fact.

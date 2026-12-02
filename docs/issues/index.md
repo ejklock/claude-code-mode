@@ -9,7 +9,6 @@
 * [0012 — A codemode result over a size budget returns its head and tail to the model and keeps the whole output in a file](0012-a-codemode-result-over-a-size-budget-returns-its-head-and-tail-to-the-model-and-keeps-the-whole-output-in-a-file.md) - open
 * [0016 — The codemode tool declares the four MCP tool hints once the mods API takes them, and a check tells the day it does](0016-the-codemode-tool-declares-the-four-mcp-tool-hints-once-the-mods-api-takes-them-and-a-check-tells-the-day-it-does.md) - open
 * [0033 — The guideline steers inline Python and Node data scripts into JavaScript codemode, measured after 30 days](0033-the-guideline-steers-inline-python-and-node-data-scripts-into-javascript-codemode-measured-after-30-days.md) - open
-* [0037 — Release prebuilt codemode-nudge binaries and fetch the pinned one from a hook shim](0037-release-prebuilt-codemode-nudge-binaries-and-fetch-the-pinned-one-from-a-hook-shim.md) - open
 
 ## Closed
 
@@ -42,3 +41,4 @@
 * [0034 — A PreToolUse hook's ask on a nested call is not enforced, so a codemode script runs what se-guard would ask about](0034-a-pretooluse-hook-s-ask-on-a-nested-call-is-not-enforced-so-a-codemode-script-runs-what-se-guard-would-ask-about.md) - closed
 * [0035 — A refused nested call tells the model how to make the same call directly, and a refused Bash call says how to rewrite it](0035-a-refused-nested-call-tells-the-model-how-to-make-the-same-call-directly-and-a-refused-bash-call-says-how-to-rewrite-it.md) - closed
 * [0036 — The plugin nudges the model to codemode at session start and after a run of separate read-only calls](0036-the-plugin-nudges-the-model-to-codemode-at-session-start-and-after-a-run-of-separate-read-only-calls.md) - closed
+* [0037 — Release prebuilt codemode-nudge binaries and fetch the pinned one from a hook shim](0037-release-prebuilt-codemode-nudge-binaries-and-fetch-the-pinned-one-from-a-hook-shim.md) - closed

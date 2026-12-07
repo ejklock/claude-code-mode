@@ -22,6 +22,8 @@ import type { CodemodeCall, CodemodeCallState, CodemodeRun } from '../types/inde
  */
 export type BridgeHost = {
   pluginRoot: string
+  /** The command that starts the child: a path or a name on PATH. */
+  nodeCommand: string
   spawn: (request: ProcessSpawnRequest) => HookStream<ProcessSpawnChunk, ProcessSpawnResult>
   /** The engine's permission verdict for a call, asked without running it. */
   checkTool: (input: ToolCheckArgs) => Promise<ToolCheckResult>
@@ -412,7 +414,7 @@ export class CodemodeBridge {
   }
 
   private async readChild(input: string, state: RunState): Promise<string> {
-    const argv = ['node', `${this.host.pluginRoot}/child/main.ts`]
+    const argv = [this.host.nodeCommand, `${this.host.pluginRoot}/child/launch.mjs`]
     const stream = this.host.spawn({ argv, input })
     const lines = new LineSplitter()
     try {

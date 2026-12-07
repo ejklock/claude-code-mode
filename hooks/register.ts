@@ -5,6 +5,7 @@ import { CodemodeBridge } from './bridge.ts'
 import { BASH_NOTE, GUIDELINE, codeDescription, describeCodemode } from './describe.ts'
 import { exposureSync, registerExposure, withoutHidden } from './expose.ts'
 import { readExposure } from './exposure.ts'
+import { readNodeCommand } from './node-command.ts'
 import { registerRender } from './render.tsx'
 import { CODEMODE_TOOL_ID } from '../shared/protocol.ts'
 
@@ -40,6 +41,7 @@ async function readCodeText(list: ListTools): Promise<string | undefined> {
 export const register: Register = (on, options) => {
   // Read first so a bad setting fails the load.
   const exposure = readExposure(options)
+  const nodeCommand = readNodeCommand(options)
   const askDialog = options.askDialog === true
   registerRender(on, options)
   registerExposure(on, exposure)
@@ -89,6 +91,7 @@ export const register: Register = (on, options) => {
     const bridge = new CodemodeBridge(
       {
         pluginRoot: $.plugin.root,
+        nodeCommand,
         spawn: request => $.process.spawn(request),
         checkTool: input => $.tool.check(input),
         ...(askDialog ? { ask: (question: string, choices: readonly string[]) => $.ui.ask(question, choices) } : {}),

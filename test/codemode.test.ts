@@ -173,7 +173,7 @@ describe('the codemode tool, mod side', () => {
     expect(stand.posts.every(post => post.socketPath === SOCKET)).toBe(true)
     expect(stand.posts.every(post => post.url.endsWith(ANSWER_PATH))).toBe(true)
     expect(stand.spawned[0]?.argv[0]).toBe('node')
-    expect(stand.spawned[0]?.argv[1]).toMatch(/child\/main\.ts$/)
+    expect(stand.spawned[0]?.argv[1]).toMatch(/child\/launch\.mjs$/)
     expect(JSON.parse(stand.spawned[0]?.input ?? '{}').code).toBe('the script')
   })
 
@@ -311,6 +311,7 @@ describe('the engine verdict before a nested call', () => {
     })
     const host: BridgeHost = {
       pluginRoot: '/plugin',
+      nodeCommand: 'node',
       spawn: (async function* () {
         yield { stream: 'stdout' as const, text: listening }
         yield { stream: 'stdout' as const, text: call(1, 'Bash', { command: 'echo x' }) }
@@ -1376,6 +1377,7 @@ describe('a done nested call whose tool ran read-only', () => {
     })
     const host = {
       pluginRoot: '/plugin',
+      nodeCommand: 'node',
       spawn: async function* () {
         yield { stream: 'stdout' as const, text: listening }
         yield { stream: 'stdout' as const, text: call(1, 'Read', { file_path: '/a' }) }
@@ -1879,6 +1881,7 @@ describe('a script deadline that passes during a WebFetch call', () => {
       'waitForFetches' in piece ? fetches >= piece.waitForFetches : posts.length >= piece.waitForPosts
     const host = {
       pluginRoot: '/plugin',
+      nodeCommand: 'node',
       spawn: async function* (input: { input?: string }) {
         spawned.push(input.input ?? '')
         for (const piece of pieces) {
@@ -1959,6 +1962,7 @@ describe('the grace a run gives a nested call still running at its end', () => {
     let sleeping = false
     const host = {
       pluginRoot: '/plugin',
+      nodeCommand: 'node',
       spawn: async function* () {
         yield { stream: 'stdout' as const, text: listening }
         yield { stream: 'stdout' as const, text: call(1, 'WebFetch', fetchInput) }
@@ -2081,6 +2085,7 @@ describe('the question a nested call with an ask verdict raises', () => {
     }) satisfies BridgeHost['ask']
     const host: BridgeHost = {
       pluginRoot: '/plugin',
+      nodeCommand: 'node',
       spawn: (async function* () {
         for (const step of steps) {
           if (typeof step === 'string') yield { stream: 'stdout' as const, text: step }
@@ -2522,4 +2527,43 @@ describe('the askDialog option, as the mod reads it', () => {
       await expect(answerToAsk($, on)).rejects.toThrow('must be a boolean')
     })
   }
+})
+
+describe('the nodePath option, as the mod reads it', () => {
+  /** Runs one script and returns the command that started the child and the file it was given. */
+  async function spawnedCommand($: Engine, on: On): Promise<readonly string[] | undefined> {
+    const stand = standIn(on, { pieces: [listening, done('ok')] })
+    await callCodemode($)
+    return stand.spawned[0]?.argv
+  }
+
+  test('an absent option starts the child with node from PATH', async ($, on) => {
+    const argv = await spawnedCommand($, on)
+    expect(argv?.[0]).toBe('node')
+    expect(argv?.[1]).toMatch(/child\/launch\.mjs$/)
+  })
+
+  test('a set option is the command that starts the child', { options: { nodePath: '/opt/node26/bin/node' } }, async ($, on) => {
+    const argv = await spawnedCommand($, on)
+    expect(argv?.[0]).toBe('/opt/node26/bin/node')
+    expect(argv?.[1]).toMatch(/child\/launch\.mjs$/)
+  })
+
+  const BLANK: [string, string][] = [
+    ['an empty string', ''],
+    ['spaces only', '   '],
+  ]
+  for (const [title, nodePath] of BLANK) {
+    test(`${title} starts the child with node from PATH`, { options: { nodePath } }, async ($, on) => {
+      expect((await spawnedCommand($, on))?.[0]).toBe('node')
+    })
+  }
+
+  test('spaces around a set option are dropped', { options: { nodePath: ' /opt/n/bin/node ' } }, async ($, on) => {
+    expect((await spawnedCommand($, on))?.[0]).toBe('/opt/n/bin/node')
+  })
+
+  test('a value that is not a string fails the load with a message naming nodePath', { options: { nodePath: 5 } }, async ($, on) => {
+    await expect(spawnedCommand($, on)).rejects.toThrow('nodePath')
+  })
 })

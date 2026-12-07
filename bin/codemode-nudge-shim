@@ -11,7 +11,7 @@
 #
 # CODEMODE_NUDGE_RELEASE_URL replaces the download base (tests use a file:// directory).
 
-CODEMODE_NUDGE_VERSION="0.13.0"
+CODEMODE_NUDGE_VERSION="0.14.0"
 
 readonly base_url="${CODEMODE_NUDGE_RELEASE_URL:-https://github.com/ejklock/claude-code-mode/releases/download/v$CODEMODE_NUDGE_VERSION}"
 readonly install_dir="${XDG_DATA_HOME:-$HOME/.local/share}/codemode-nudge/$CODEMODE_NUDGE_VERSION"

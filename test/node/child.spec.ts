@@ -13,6 +13,7 @@ import { ANSWER_PATH, EXPOSED_TOOLS, parseChildMessage, parseRunRequest } from '
 import type { CallAnswer, ChildMessage, McpTool, RunRequest } from '../../shared/protocol.ts'
 
 const CHILD = join(dirname(fileURLToPath(import.meta.url)), '../../child/main.ts')
+const LAUNCHER = join(dirname(fileURLToPath(import.meta.url)), '../../child/launch.mjs')
 
 type CallMessage = Extract<ChildMessage, { type: 'call' }>
 type DoneMessage = Extract<ChildMessage, { type: 'done' }>
@@ -37,37 +38,45 @@ function post(socketPath: string, answer: CallAnswer): Promise<void> {
   })
 }
 
+type RunState = {
+  calls: CallMessage[]
+  answers: Promise<void>[]
+  postedIds: number[]
+  socketPath: string
+  done: DoneMessage | undefined
+}
+
+/** Takes one message from the child into the run state, answering a call as soon as it arrives or once held. */
+function takeMessage(state: RunState, message: ChildMessage, answerer: Answerer, holdCalls: number): void {
+  if (message.type === 'listening') state.socketPath = message.socketPath
+  if (message.type === 'done') state.done = message
+  if (message.type !== 'call') return
+  state.calls.push(message)
+  if (holdCalls === 0) {
+    state.answers.push(post(state.socketPath, { id: message.id, ...answerer(message) } as CallAnswer))
+    state.postedIds.push(message.id)
+  } else if (state.calls.length === holdCalls) {
+    state.answers.push(postNewestFirst(state.socketPath, state.calls, answerer, state.postedIds))
+  }
+}
+
 /** With `holdCalls` set, the answers wait for that many calls, then go out newest first. */
-async function runChild(code: string, answerer: Answerer, holdCalls = 0): Promise<Outcome> {
-  const child = spawn('node', [CHILD], { stdio: ['pipe', 'pipe', 'inherit'] })
+async function runChild(code: string, answerer: Answerer, holdCalls = 0, entry = CHILD): Promise<Outcome> {
+  const child = spawn('node', [entry], { stdio: ['pipe', 'pipe', 'inherit'] })
   const exited = new Promise<number | null>(resolve => child.on('close', resolve))
   const run: RunRequest = { code, timeoutMs: 20_000 }
   child.stdin.end(JSON.stringify(run))
 
-  const calls: CallMessage[] = []
-  const answers: Promise<void>[] = []
-  const postedIds: number[] = []
-  let socketPath = ''
-  let done: DoneMessage | undefined
+  const state: RunState = { calls: [], answers: [], postedIds: [], socketPath: '', done: undefined }
   for await (const line of createInterface({ input: child.stdout })) {
     const message = parseChildMessage(line)
     assert.ok(message, `child wrote a line outside the protocol: ${line}`)
-    if (message.type === 'listening') socketPath = message.socketPath
-    if (message.type === 'call') {
-      calls.push(message)
-      if (holdCalls === 0) {
-        answers.push(post(socketPath, { id: message.id, ...answerer(message) } as CallAnswer))
-        postedIds.push(message.id)
-      } else if (calls.length === holdCalls) {
-        answers.push(postNewestFirst(socketPath, calls, answerer, postedIds))
-      }
-    }
-    if (message.type === 'done') done = message
+    takeMessage(state, message, answerer, holdCalls)
   }
-  await Promise.all(answers)
+  await Promise.all(state.answers)
   const exitCode = await exited
-  assert.ok(done, 'child closed its output without a closing line')
-  return { done, calls, postedIds, socketPath, exitCode }
+  assert.ok(state.done, 'child closed its output without a closing line')
+  return { done: state.done, calls: state.calls, postedIds: state.postedIds, socketPath: state.socketPath, exitCode }
 }
 
 async function postNewestFirst(
@@ -365,6 +374,7 @@ const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..')
 /** A host with inert defaults; a test overrides the parts it drives. */
 const makeHost = (overrides: Partial<BridgeHost>): BridgeHost => ({
   pluginRoot: PLUGIN_ROOT,
+  nodeCommand: 'node',
   spawn: () => {
     throw new Error('this test gave the host no spawn')
   },
@@ -581,5 +591,25 @@ describe('a late-answer failure recorded before the closing line is read', () =>
     const failure = failureOf((await runScripted('exit-without-closing')).outcome)
     assert.match(failure.split('\n')[0] ?? '', /could not reach the child: socket hung up/)
     assert.doesNotMatch(failure, /ReferenceError/)
+  })
+})
+
+describe('the codemode child started through its launcher on a supported Node.js', () => {
+  it('announces its socket and a script that prints a value closes with that output', async () => {
+    const outcome = await runChild(`text('launched-ok')`, answerByTool, 0, LAUNCHER)
+    assert.equal(outcome.done.ok, true)
+    assert.equal(outcome.done.ok ? outcome.done.output : '', 'launched-ok')
+    assertCleanExit(outcome)
+  })
+
+  it('answers a nested call the same way as the child started directly', async () => {
+    const outcome = await runChild(`text(await tools.Read({ file_path: '/a' }))`, answerByTool, 0, LAUNCHER)
+    assert.equal(outcome.done.ok, true)
+    assert.match(outcome.done.ok ? outcome.done.output : '', /FILE-BODY/)
+    assert.deepEqual(
+      outcome.calls.map(call => [call.tool, call.input]),
+      [['Read', { file_path: '/a' }]],
+    )
+    assertCleanExit(outcome)
   })
 })

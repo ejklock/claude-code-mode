@@ -42,6 +42,12 @@
       "title": "Ask before a nested call the session would ask about",
       "description": "When the session's permission rules answer ask for a call a codemode script makes, open the engine's own question dialog once for that call and run it only if you allow it. Off by default: such a call is refused. In a non-interactive (-p) run there is no one to ask, so it stays refused.",
       "default": false
+    },
+    "nodePath": {
+      "type": "string",
+      "title": "Node.js command (nodePath)",
+      "description": "The command that starts the codemode child, a path such as /opt/node/bin/node or a name on PATH. It must be Node.js 22.19 or newer. Leave it empty to use the first node on PATH.",
+      "default": ""
     }
   }
 }

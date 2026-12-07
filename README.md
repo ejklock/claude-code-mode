@@ -71,7 +71,7 @@ sequenceDiagram
     participant C as Node child (pi-codemode)
     participant CC as Claude Code tool call
     M->>Mod: codemode({ code })
-    Mod->>C: spawn node child/main.ts, send the script
+    Mod->>C: spawn node child/launch.mjs (checks the Node.js version, then loads the child), send the script
     C-->>Mod: listening on a Unix socket
     loop each tools.X(args) in the script
         C-->>Mod: call { id, tool, input } (stdout line)
@@ -92,7 +92,7 @@ sequenceDiagram
 ## Requirements
 
 - Claude Code with mods support (tested on 2.1.291 and 2.1.292; the mods API is early access).
-- Node.js 22.19 or newer on your `PATH` (tested on Node 26).
+- Node.js 22.19 or newer (tested on Node 26). The child starts with the first `node` on your `PATH`, which a project that switches Node versions may point at an older one; below 22.19 the codemode run fails with one line naming the version and path it found. Set the `nodePath` plugin option to a newer node to start the child with it instead.
 - `bash` and `curl`, for the nudge hooks: a fact at session start, and one after two separate read-only calls in a row, that the next batch belongs in one codemode script. Their binary is downloaded from the pinned release the first time a hook runs and checked against its `.sha256`; on another platform, or with no network, they stay silent and codemode works as before.
 
 ## Install
@@ -161,6 +161,20 @@ In a script:
 | `text(value)` / `console.log(value)` | Adds to the output that returns to the model. |
 
 The script is the body of an async function, so top-level `await` works. `return` and `exit()` end the script; only what it prints with `text()` or `console.log()` comes back. Scripts time out after 120 seconds. Every `tools.*` call is first checked against the session's permission mode and rules through the engine's verdict, so `Write` and `Edit` follow `acceptEdits`, allow rules and deny rules; a call the verdict does not allow, one that would ask included, never runs, and the refusal reaches the script as a rejection; for `ask` it adds that the call did not run and may be made directly, outside codemode, where the session's permission mode decides it (an MCP tool first needs ToolSearch `select:<name>`, and a refused Bash call also gets a note to rewrite it as one command without `cd`, pipes or redirections, with absolute paths, and with git run in the session's directory without `-C`). The `askDialog` option changes that for `ask` only.
+
+### Choosing the Node.js that starts the child
+
+The child runs on the first `node` on the session's `PATH`. A project that switches Node versions by directory (nvm, fnm, volta) can put one older than 22.19 first; the codemode run then fails at once with one line, for example `codemode needs Node.js 22.19 or newer, but /home/you/.nvm/versions/node/v18.20.0/bin/node is 18.20.0; set the codemode plugin option nodePath to a newer node, or put one first on PATH.` Set the plugin option `nodePath` to the command that starts the child, a path or a name on `PATH`; empty, the default, uses `node` from `PATH`. In `settings.json`, under the plugin's name:
+
+```json
+{
+  "pluginConfigs": {
+    "codemode": {
+      "options": { "nodePath": "/opt/node26/bin/node" }
+    }
+  }
+}
+```
 
 ### Asking about a call the session would ask about
 

@@ -1,5 +1,6 @@
 // A stand-in MCP server for the end-to-end run: stdio, newline-delimited JSON-RPC, two text resources,
 // an `echo` tool and a `create_record` tool that fails once, on its fourth call, and logs every call to a ledger file.
+// In its late mode (FAKE_LATE_TOOL, below) it lists a single tool that appears while a client is connected.
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
@@ -52,6 +53,49 @@ function sealRecord(id, seal) {
   send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], ...(given ? {} : { isError: true }) } })
 }
 
+// With FAKE_LATE_TOOL set to a tool name, the server lists no tool at first. It watches for the file named by
+// FAKE_LATE_MARKER; once the file exists it lists that one tool and sends `notifications/tools/list_changed` once.
+// A call of the tool before then is an error. With FAKE_LATE_LOG set, every list, call and the marker sighting
+// is appended to that file, one line each, in order: `list\t0` or `list\t1` (tools listed), `marker`, `call\t<text>`,
+// `refused\t<tool>`.
+const LATE_TOOL = process.env.FAKE_LATE_TOOL ?? ''
+const LATE_POLL_MS = 50
+let lateListed = false
+
+const lateLog = entry => {
+  if (process.env.FAKE_LATE_LOG) appendFileSync(process.env.FAKE_LATE_LOG, `${entry}\n`)
+}
+
+function watchForMarker() {
+  const marker = process.env.FAKE_LATE_MARKER
+  if (LATE_TOOL === '' || !marker) return
+  const timer = setInterval(() => {
+    if (!existsSync(marker)) return
+    clearInterval(timer)
+    lateLog('marker')
+    lateListed = true
+    send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
+  }, LATE_POLL_MS)
+  // The server ends with its input; the watch alone does not keep it alive.
+  timer.unref()
+}
+
+function handleLate({ id, method, params }) {
+  if (method === 'tools/list') {
+    lateLog(`list\t${lateListed ? 1 : 0}`)
+    const inputSchema = { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] }
+    const tools = lateListed ? [{ name: LATE_TOOL, description: 'Echoes the text back; listed only after the marker appears.', inputSchema }] : []
+    return send({ jsonrpc: '2.0', id, result: { tools } })
+  }
+  if (!lateListed || params?.name !== LATE_TOOL) {
+    lateLog(`refused\t${params?.name ?? ''}`)
+    return send({ jsonrpc: '2.0', id, error: { code: -32602, message: `no tool ${params?.name ?? ''} is listed` } })
+  }
+  const text = `late-echo: ${params.arguments?.text ?? ''}`
+  lateLog(`call\t${params.arguments?.text ?? ''}`)
+  send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } })
+}
+
 function handle({ id, method, params }) {
   if (method === 'initialize') {
     return send({
@@ -59,11 +103,12 @@ function handle({ id, method, params }) {
       id,
       result: {
         protocolVersion: params?.protocolVersion ?? '2025-06-18',
-        capabilities: { tools: {}, resources: {} },
+        capabilities: { tools: LATE_TOOL === '' ? {} : { listChanged: true }, resources: {} },
         serverInfo: { name: 'fake', version: '1.0.0' },
       },
     })
   }
+  if (LATE_TOOL !== '' && (method === 'tools/list' || method === 'tools/call')) return handleLate({ id, method, params })
   if (method === 'resources/list') {
     const resources = RESOURCES.map(({ uri, name, mimeType }) => ({ uri, name, mimeType }))
     return send({ jsonrpc: '2.0', id, result: { resources } })
@@ -95,6 +140,8 @@ function handle({ id, method, params }) {
   }
   if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32601, message: `no method ${method}` } })
 }
+
+watchForMarker()
 
 for await (const line of createInterface({ input: process.stdin })) {
   if (line.trim() !== '') handle(JSON.parse(line))

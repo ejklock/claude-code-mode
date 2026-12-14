@@ -3358,6 +3358,8 @@ describe('a call to an MCP tool that is not in the run list', () => {
     holdsRead?: number
     /** The pause with this number (from 1) rejects with `the clock is gone`. */
     rejectsPause?: number
+    /** The child sends its calls after its closing line instead of before it. */
+    callsAfterDone?: true
   }
 
   /** Lets queued continuations run, so a line the child writes during a pause is read before the pause ends. */
@@ -3367,6 +3369,7 @@ describe('a call to an MCP tool that is not in the run list', () => {
 
   /** Whether the state the script waits for before it ends has been reached. */
   function awaitedStateReached(options: Options, result: Trial): boolean {
+    if (options.callsAfterDone === true) return true
     if (options.holdsRead !== undefined) return result.reads > options.holdsRead
     return options.endsAfterSleeps === undefined ? result.posts.length >= options.calls.length : result.sleeps.length >= options.endsAfterSleeps
   }
@@ -3404,11 +3407,16 @@ describe('a call to an MCP tool that is not in the run list', () => {
       pluginRoot: '/plugin',
       nodeCommand: 'node',
       spawn: (async function* () {
+        const callLines = options.calls.map((written, index) => ({ stream: 'stdout' as const, text: call(index + 1, written.tool, written.input ?? {}) }))
         yield { stream: 'stdout' as const, text: listening }
-        for (const [index, written] of options.calls.entries()) yield { stream: 'stdout' as const, text: call(index + 1, written.tool, written.input ?? {}) }
+        if (options.callsAfterDone !== true) yield* callLines
         // Bounded, so a bridge that never reaches the awaited state fails the test instead of hanging it.
         for (let turn = 0; turn < 2_000 && !awaitedStateReached(options, result); turn += 1) await settle()
         yield { stream: 'stdout' as const, text: ending }
+        if (options.callsAfterDone === true) {
+          yield* callLines
+          for (let turn = 0; turn < 2_000 && result.posts.length < callLines.length; turn += 1) await settle()
+        }
         // The bridge asks for the next line only after it has taken the closing one.
         releaseHeld()
         return { code: 0, signal: null }
@@ -3648,6 +3656,15 @@ describe('a call to an MCP tool that is not in the run list', () => {
     expect(run.ran).toEqual([])
     expect(run.posts).toEqual([{ id: 1, ok: false, error: reason }])
     expect(run.failure).toContain(`#1 ${LATE.name} {} — denied: ${reason}`)
+  })
+
+  test('a call that arrives after the closing line, for a tool the list holds only at that read, runs no check and no call and is refused as ended', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name, input: { q: 1 } }], listing: appearsAt(1, LATE), callsAfterDone: true })
+    expect(run.reads).toBe(2)
+    expect(run.sleeps).toEqual([])
+    expect(run.checks).toEqual([])
+    expect(run.ran).toEqual([])
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: `MCP tool ${LATE.name}: the script ended before the tool appeared, so the call was not run` }])
   })
 
   test('a pause that rejects on a later try refuses the call once with its error, with no further read, check or call', async () => {

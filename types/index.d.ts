@@ -2,7 +2,7 @@ export type CodemodeCallState = 'running' | 'done' | 'denied' | 'failed'
 
 /** One nested call a codemode script made through the session's tools. */
 export type CodemodeCall = {
-  /** The id the script's child gave the call; unique within its run. */
+  /** The id the script's child gave the call, or 0 for the mod's own `printenv TMPDIR` read; unique within its run. */
   id: number
   tool: string
   /** One short line naming the target: a file path, the first line of a command. */

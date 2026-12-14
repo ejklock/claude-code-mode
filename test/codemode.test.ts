@@ -3,10 +3,10 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import { CALL_LIMIT, CallLedger, CodemodeBridge, thrownOutcome } from '../hooks/bridge.ts'
-import type { BridgeHost } from '../hooks/bridge.ts'
+import type { BridgeHost, TmpdirState } from '../hooks/bridge.ts'
 import { exposureSync } from '../hooks/expose.ts'
 import { readExposure } from '../hooks/exposure.ts'
-import { EXPOSED_DOCS, GUIDELINE, codeDescription, describeCodemode, toolDocs } from '../hooks/describe.ts'
+import { DESCRIPTION_CAP, EXPOSED_DOCS, GUIDELINE, codeDescription, describeCodemode, toolDocs } from '../hooks/describe.ts'
 import type { ToolDoc } from '../hooks/describe.ts'
 import { ANSWER_PATH, EXPOSED_TOOLS } from '../shared/protocol.ts'
 import type { CodemodeRun } from '../types/index.d.ts'
@@ -30,7 +30,13 @@ type Plan = {
   /** Every answer POST is refused by the transport. */
   postFails?: boolean
   /** What the engine's permission check answers for a tool; absent means allow. A throw makes the check itself fail. */
-  verdict?: (tool: string) => { decision: 'allow' | 'ask' | 'deny'; reason?: string; rule?: string }
+  verdict?: (tool: string, input: Record<string, unknown>) => { decision: 'allow' | 'ask' | 'deny'; reason?: string; rule?: string }
+  /** The session allows the mod's `printenv TMPDIR` read; absent, the check refuses it and the mod learns no value. */
+  readsTmpdir?: boolean
+  /** What the Bash tool answers for a command; absent, the command without a leading `echo `. */
+  bashText?: (command: string) => string
+  /** What the Bash tool answers for the mod's `printenv TMPDIR` read, whole, or a throw; absent, `bashText` answers it. */
+  printenv?: () => Record<string, unknown>
 }
 type Post = { url: string; socketPath: string | undefined; body: Record<string, unknown> }
 
@@ -56,11 +62,17 @@ function standInPosts(on: On, refused: boolean, posts: Post[], waiters: { count:
   })
 }
 
-/** Stands in for the engine's permission check: it answers `verdict`, or allow, and records what it was asked. */
-function standInCheck(on: On, verdict: Plan['verdict'], asked: StandIn['checks']): void {
+/**
+ * Stands in for the engine's permission check: it answers `verdict`, or allow, and records what it was asked. The mod's
+ * own `printenv TMPDIR` read is denied and left unrecorded unless `readsTmpdir` is set, as in a session with no allow
+ * rule for it, so a plan's calls and checks are the script's alone.
+ */
+function standInCheck(on: On, verdict: Plan['verdict'], asked: StandIn['checks'], readsTmpdir: boolean): void {
   on('tool.check', (_$, e) => {
-    asked.push({ tool: e.tool, input: { ...(e.input as Record<string, unknown>) } })
-    return verdict?.(e.tool) ?? { decision: 'allow' as const }
+    const input = { ...(e.input as Record<string, unknown>) }
+    if (input.command === 'printenv TMPDIR' && !readsTmpdir) return { decision: 'deny' as const }
+    asked.push({ tool: e.tool, input })
+    return verdict?.(e.tool, input) ?? { decision: 'allow' as const }
   })
 }
 
@@ -70,7 +82,7 @@ function standInCheck(on: On, verdict: Plan['verdict'], asked: StandIn['checks']
  */
 function standIn(on: On, plan: Plan): StandIn {
   const stand: StandIn = { checks: [], posts: [], spawned: [], toolsSeen: [], bashInputs: [] }
-  standInCheck(on, plan.verdict, stand.checks)
+  standInCheck(on, plan.verdict, stand.checks, plan.readsTmpdir === true)
   const waiters: { count: number; release: () => void }[] = []
   const arrived = (count: number): Promise<void> =>
     stand.posts.length >= count
@@ -97,7 +109,8 @@ function standIn(on: On, plan: Plan): StandIn {
   on('tool.call', { tool: 'Bash' }, (_$, e) => {
     stand.toolsSeen.push('Bash')
     stand.bashInputs.push({ ...e })
-    return { result: 'unused', text: String(e.command).replace(/^echo /, '') }
+    if (e.command === 'printenv TMPDIR' && plan.printenv !== undefined) return plan.printenv() as { result: string }
+    return { result: 'unused', text: plan.bashText?.(String(e.command)) ?? String(e.command).replace(/^echo /, '') }
   })
   return stand
 }
@@ -320,6 +333,7 @@ describe('the engine verdict before a nested call', () => {
         return { code: 0, signal: null }
       }) as unknown as BridgeHost['spawn'],
       checkTool,
+      cwd: async () => '/work',
       callTool: async input => {
         ran.push(input.tool)
         return { result: 'unused', text: 'ran' } as Awaited<ReturnType<BridgeHost['callTool']>>
@@ -1007,6 +1021,27 @@ describe('the sections follow the connected tools', () => {
   })
 })
 
+describe('the codemode description names the TMPDIR global', () => {
+  const SENTENCE =
+    'Runs a shell command; the global `TMPDIR` holds the Bash tool\'s temporary directory, or `undefined` when it could not be read: interpolate it instead of writing `$TMPDIR`.'
+
+  test('the Bash section of the `code` description opens with the sentence', () => {
+    const section = codeDescription()
+      .split('\n\n')
+      .find(part => part.startsWith('### `Bash`'))
+    expect(section).toBe(
+      `### \`Bash\`\n${SENTENCE} \`tools.Bash(args)\` takes \`command\`, optional \`timeout\` (milliseconds), and resolves to the command output.`,
+    )
+  })
+
+  test('the tool description is unchanged, within the cap, and does not name the global', () => {
+    const description = describeCodemode()
+    expect(description.length).toBe(2008)
+    expect(description.length).toBeLessThanOrEqual(DESCRIPTION_CAP)
+    expect(description).not.toContain('TMPDIR')
+  })
+})
+
 describe('the codemode description source', () => {
   test('Proves C2: a stand-in source with an extra argument shows up in the description', () => {
     const specs = {
@@ -1387,6 +1422,7 @@ describe('a done nested call whose tool ran read-only', () => {
         return { code: 0, signal: null }
       },
       checkTool: async () => ({ decision: 'allow' as const }),
+      cwd: async () => '/work',
       callTool: async (input: { tool: string }) =>
         input.tool === 'Read'
           ? { result: 'unused', text: 'listing', isReadOnly: true as const }
@@ -1891,6 +1927,7 @@ describe('a script deadline that passes during a WebFetch call', () => {
         return { code: 0, signal: null }
       },
       checkTool: async () => ({ decision: 'allow' as const }),
+      cwd: async () => '/work',
       callTool: async () => {
         fetches += 1
         wake()
@@ -1971,6 +2008,7 @@ describe('the grace a run gives a nested call still running at its end', () => {
         return { code: 0, signal: null }
       },
       checkTool: async () => ({ decision: 'allow' as const }),
+      cwd: async () => '/work',
       callTool: async () => {
         called = true
         return { result: 'unused', text: await new Promise<string>(resolve => (answer = resolve)) }
@@ -2046,7 +2084,7 @@ describe('the question a nested call with an ask verdict raises', () => {
   const REASON = "Claude requested permissions to write to /work/a.txt, but you haven't granted it yet."
   const DIRECT = " It did not run. You may make the same call directly, outside codemode, where the session's permission mode decides it."
   const REWRITE =
-    " It may also run inside codemode if rewritten as one command without `cd <dir> &&`, pipes or redirections such as `2>&1`, with absolute paths, and with git run in the session's directory without `-C`."
+    " Inside codemode a Bash command runs when an allow rule covers it; pipes, `&&` and redirections such as `2>&1` are fine. To run it there, move a shell variable, a loop or `$(…)` to JavaScript and interpolate the value into the command, name files by absolute path instead of `cd`, and write a project file with `tools.Write` instead of a redirection. Git in another checkout, or a command no allow rule covers, is the direct call."
   const writeInput = { file_path: '/work/a.txt', content: 'one' }
 
   type Step = string | { until: () => boolean } | { posts: number } | { asked: number }
@@ -2094,6 +2132,7 @@ describe('the question a nested call with an ask verdict raises', () => {
         return { code: 0, signal: null }
       }) as unknown as BridgeHost['spawn'],
       checkTool: verdict,
+      cwd: async () => '/work',
       ...(counted === undefined ? {} : { ask: counted }),
       callTool: async input => {
         ran.push({ ...input })
@@ -2394,6 +2433,19 @@ describe('the question a nested call with an ask verdict raises', () => {
     expect(stand.ran).toEqual([])
     expect(stand.posts[0]).toEqual({ id: 1, ok: false, error: `Bash: ${REASON}${DIRECT}${REWRITE}` })
     expect(String(stand.posts[0]?.error)).not.toContain('ToolSearch')
+    expect(String(stand.posts[0]?.error)).not.toContain('without `cd')
+    expect(String(stand.posts[0]?.error)).not.toMatch(/pipes or\sredirections such as/)
+  })
+
+  test('a deny verdict on Bash carries no direct-call or rewrite hint', async () => {
+    const stand = askHost(
+      [listening, call(1, 'Bash', { command: 'rm -rf /x' }), { posts: 1 }, done('caught')],
+      async () => ({ decision: 'deny', reason: 'denied by a rule' }),
+      undefined,
+    )
+    await new CodemodeBridge(stand.host, 1_000).run('the script', 'run-1')
+    expect(stand.ran).toEqual([])
+    expect(stand.posts[0]).toEqual({ id: 1, ok: false, error: 'Bash: denied by a rule' })
   })
 
   test('an ask verdict on Read with no dialog gets the direct-call hint and no Bash rewrite sentence', async () => {
@@ -2565,5 +2617,692 @@ describe('the nodePath option, as the mod reads it', () => {
 
   test('a value that is not a string fails the load with a message naming nodePath', { options: { nodePath: 5 } }, async ($, on) => {
     await expect(spawnedCommand($, on)).rejects.toThrow('nodePath')
+  })
+})
+
+describe('a nested git -C to the directory the session runs in', () => {
+  const SESSION = '/work/repo'
+
+  type NestedCall = { tool: string; input: Record<string, unknown> }
+  type Seen = {
+    checked: NestedCall[]
+    ran: Record<string, unknown>[]
+    answers: Record<string, unknown>[]
+    reads: number
+    error: string
+    runs: CodemodeRun[]
+  }
+
+  /**
+   * Runs the nested calls one after the other through a typed host. `cwd` answers each directory read in turn, and the
+   * script ends in an error so the failure ledger is part of what comes back. `ask` stands for the engine's dialog.
+   */
+  async function run(
+    calls: NestedCall[],
+    cwd: BridgeHost['cwd'],
+    verdict: BridgeHost['checkTool'] = async () => ({ decision: 'allow' }),
+    ask?: BridgeHost['ask'],
+  ): Promise<Seen> {
+    const seen: Seen = { checked: [], ran: [], answers: [], reads: 0, error: '', runs: [] }
+    let release = (): void => {}
+    const posted = (count: number): Promise<void> =>
+      seen.answers.length >= count ? Promise.resolve() : new Promise<void>(resolve => (release = resolve))
+    const host: BridgeHost = {
+      pluginRoot: '/plugin',
+      nodeCommand: 'node',
+      spawn: (async function* () {
+        yield { stream: 'stdout' as const, text: listening }
+        for (const [index, nested] of calls.entries()) {
+          yield { stream: 'stdout' as const, text: call(index + 1, nested.tool, nested.input) }
+          await posted(index + 1)
+        }
+        yield { stream: 'stdout' as const, text: failedDone('stop') }
+        return { code: 0, signal: null }
+      }) as unknown as BridgeHost['spawn'],
+      checkTool: async input => {
+        seen.checked.push({ tool: input.tool, input: { ...(input.input as Record<string, unknown>) } })
+        return verdict(input)
+      },
+      cwd: async () => {
+        seen.reads += 1
+        return cwd()
+      },
+      callTool: async input => {
+        seen.ran.push({ ...input })
+        return { result: 'unused', text: 'ran' } as Awaited<ReturnType<BridgeHost['callTool']>>
+      },
+      ...(ask === undefined ? {} : { ask }),
+      listTools: async () => [],
+      post: async (_url, init) => {
+        seen.answers.push(JSON.parse(init.body ?? '{}') as Record<string, unknown>)
+        release()
+        return { status: 204, ok: true, headers: {}, text: '' }
+      },
+      publish: async change => {
+        seen.runs = change(seen.runs)
+      },
+      now: async () => 1_000,
+      sleep: async () => undefined,
+    }
+    const outcome = await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
+    seen.error = outcome.ok ? '' : outcome.error
+    return seen
+  }
+
+  const bash = (command: unknown, rest: Record<string, unknown> = {}): NestedCall => ({ tool: 'Bash', input: { command, ...rest } })
+  const inSession = async (): Promise<string> => SESSION
+
+  /** The command the verdict and the tool saw for one nested Bash command. */
+  async function commandSeen(command: unknown, cwd: BridgeHost['cwd'] = inSession): Promise<{ checked: unknown; ran: unknown }> {
+    const seen = await run([bash(command)], cwd)
+    return { checked: seen.checked[0]?.input.command, ran: seen.ran[0]?.command }
+  }
+
+  const REWRITTEN: [string, string][] = [
+    ['git -C /work/repo status', 'git status'],
+    ['git -C /work/repo/ log --oneline | head -3', 'git log --oneline | head -3'],
+    ["git -C '/work/repo' diff", 'git diff'],
+    ['git -C "/work/repo" diff', 'git diff'],
+    ['git -C /work/repo//   status', 'git status'],
+  ]
+  for (const [written, expected] of REWRITTEN) {
+    test(`the verdict is asked, and the tool run, on ${expected} for ${written}`, async () => {
+      expect(await commandSeen(written)).toEqual({ checked: expected, ran: expected })
+    })
+  }
+
+  const UNTOUCHED: [string, string][] = [
+    ['the parent directory', 'git -C /work status'],
+    ['a subdirectory', 'git -C /work/repo/sub status'],
+    ['a sibling that shares the prefix', 'git -C /work/repo-other status'],
+    ['nothing after the directory', 'git -C /work/repo'],
+    ['only an operator after the directory', 'git -C /work/repo | head'],
+    ['the current directory written as a dot', 'git -C . status'],
+    ['another option before the pair', 'git -c core.fsmonitor=x -C /work/repo status'],
+    ['a second pair after the first', 'git -C /work/repo -C /elsewhere status'],
+    ['a variable inside double quotes', 'git -C "/work/repo$X" status'],
+    ['a command substitution inside double quotes', 'git -C "$(pwd)" status'],
+    ['a variable unquoted', 'git -C $PWD status'],
+    ['mismatched quotes', 'git -C \'/work/repo" status'],
+    ['quotes that only cover part of the path', "git -C '/work'/repo status"],
+    ['a command that follows a cd', 'cd /tmp && git -C /work/repo status'],
+    ['a command after a semicolon', 'ls; git -C /work/repo status'],
+    ['a command with leading space', ' git -C /work/repo status'],
+    ['another program whose name starts with git', 'gitk -C /work/repo'],
+  ]
+  for (const [title, written] of UNTOUCHED) {
+    test(`${title} reaches the verdict and the tool as written`, async () => {
+      expect(await commandSeen(written)).toEqual({ checked: written, ran: written })
+    })
+  }
+
+  test('a tool other than Bash with a command key is left as written and the directory is not read', async () => {
+    const seen = await run([{ tool: 'Read', input: { command: 'git -C /work/repo status', file_path: '/a' } }], inSession)
+    expect(seen.checked[0]?.input.command).toBe('git -C /work/repo status')
+    expect(seen.ran[0]?.command).toBe('git -C /work/repo status')
+    expect(seen.reads).toBe(0)
+  })
+
+  test('a Bash command that is not a string is left as given', async () => {
+    const seen = await run([bash(42)], inSession)
+    expect(seen.checked[0]?.input.command).toBe(42)
+    expect(seen.ran[0]?.command).toBe(42)
+  })
+
+  const UNUSABLE: [string, BridgeHost['cwd']][] = [
+    ['a read that rejects', async () => Promise.reject(new Error('no session'))],
+    ['an empty directory', async () => ''],
+    ['a relative directory', async () => 'work/repo'],
+  ]
+  for (const [title, cwd] of UNUSABLE) {
+    test(`${title} leaves the command as written and the script is not failed by it`, async () => {
+      const seen = await run([bash('git -C /work/repo status')], cwd)
+      expect(seen.checked[0]?.input.command).toBe('git -C /work/repo status')
+      expect(seen.ran[0]?.command).toBe('git -C /work/repo status')
+      expect(seen.answers[0]).toEqual({ id: 1, ok: true, text: 'ran' })
+    })
+  }
+
+  test('a session in the root directory leaves a git -C to the root as written', async () => {
+    expect(await commandSeen('git -C / status', async () => '/')).toEqual({ checked: 'git -C / status', ran: 'git -C / status' })
+  })
+
+  test('the other keys of the input are passed as given beside the shorter command', async () => {
+    const extra = { timeout: 5000, description: 'Show the status' }
+    const seen = await run([bash('git -C /work/repo status', extra)], inSession)
+    expect(seen.checked).toEqual([{ tool: 'Bash', input: { command: 'git status', ...extra } }])
+    expect(seen.ran[0]).toEqual({ command: 'git status', ...extra, tool: 'Bash' })
+  })
+
+  test('an ask verdict refuses with the engine reason and the direct-call hint, and runs nothing', async () => {
+    const reason = 'Claude requested permissions to use Bash, but you haven\'t granted it yet.'
+    const seen = await run([bash('git -C /work/repo status')], inSession, async () => ({ decision: 'ask', reason }))
+    expect(seen.ran).toEqual([])
+    expect(String(seen.answers[0]?.error)).toContain(`Bash: ${reason} It did not run.`)
+  })
+
+  test('the failure ledger shows the command as the script wrote it', async () => {
+    const seen = await run([bash('git -C /work/repo status')], inSession)
+    expect(seen.error).toContain('#1 Bash {"command":"git -C /work/repo status"} — done: ran')
+  })
+
+  test('each call is decided by its own reading of the directory', async () => {
+    // The rewritten first call reads twice (before and after its verdict); the second is not rewritten and reads once.
+    const readings = ['/work/repo', '/work/repo', '/work/other']
+    const seen = await run(
+      [bash('git -C /work/repo status'), bash('git -C /work/repo status')],
+      async () => readings.shift() ?? '',
+    )
+    expect(seen.checked.map(entry => entry.input.command)).toEqual(['git status', 'git -C /work/repo status'])
+    expect(seen.ran.map(entry => entry.command)).toEqual(['git status', 'git -C /work/repo status'])
+    expect(seen.reads).toBe(3)
+  })
+
+  /** A path the shell would not read literally stays as written even when it equals the session's directory. */
+  const NOT_LITERAL: [string, string, string][] = [
+    ['a variable inside double quotes', '/work/repo$X', 'git -C "/work/repo$X" status'],
+    ['a backtick inside double quotes', '/work/re`po', 'git -C "/work/re`po" status'],
+    ['a backslash inside double quotes', '/work/a\\b', 'git -C "/work/a\\b" status'],
+    ['a newline inside double quotes', '/work/a\nb', 'git -C "/work/a\nb" status'],
+    ['a newline inside single quotes', '/work/a\nb', "git -C '/work/a\nb' status"],
+    ...[...'^*?[]{}~!#$`;&|<>()\'"\\'].map((char): [string, string, string] => [
+      `the bare character ${char}`,
+      `/work/a${char}b`,
+      `git -C /work/a${char}b status`,
+    ]),
+  ]
+  for (const [title, directory, written] of NOT_LITERAL) {
+    test(`${title} in a path equal to the session directory is left as written`, async () => {
+      expect(await commandSeen(written, async () => directory)).toEqual({ checked: written, ran: written })
+    })
+  }
+
+  const SHAPES_UNTOUCHED: [string, string][] = [
+    ['a tab after git', 'git\t-C /work/repo status'],
+    ['a tab between the path and the rest', 'git -C /work/repo\tstatus'],
+    ['a second option glued to the capital C', 'git -C /work/repo -Cx status'],
+    ['a rest that starts with a comment', 'git -C /work/repo #status'],
+    ['a rest that starts with an ampersand', 'git -C /work/repo &status'],
+    ['a rest that starts with a backslash and a newline', 'git -C /work/repo \\\nstatus'],
+    ['an empty path', "git -C '' status"],
+  ]
+  for (const [title, written] of SHAPES_UNTOUCHED) {
+    test(`${title} reaches the verdict and the tool as written`, async () => {
+      expect(await commandSeen(written)).toEqual({ checked: written, ran: written })
+    })
+  }
+
+  const WITH_SPACE: [string, string, string][] = [
+    ['single quotes', '/work/my repo', "git -C '/work/my repo' status"],
+    ['double quotes', '/work/my repo', 'git -C "/work/my repo" status'],
+  ]
+  for (const [title, directory, written] of WITH_SPACE) {
+    test(`a session directory holding a space is rewritten in ${title}`, async () => {
+      expect(await commandSeen(written, async () => directory)).toEqual({ checked: 'git status', ran: 'git status' })
+    })
+  }
+
+  describe('when the directory moves while the verdict is pending', () => {
+    const WRITTEN = 'git -C /work/repo add .'
+    const REFUSED = 'Claude requested permissions to use Bash, but you haven\'t granted it yet.'
+    const commandOf = (check: Parameters<BridgeHost['checkTool']>[0]): unknown => (check.input as Record<string, unknown>).command
+
+    /** The first reading is the session's directory; the second answers `later`, or rejects when it is an Error. */
+    const readings =
+      (later: string | Error): BridgeHost['cwd'] => {
+        let count = 0
+        return async () => {
+          count += 1
+          if (count === 1) return SESSION
+          return later instanceof Error ? Promise.reject(later) : later
+        }
+      }
+
+    const SAME: [string, string][] = [
+      ['an unchanged directory', '/work/repo'],
+      ['the same directory with a trailing slash', '/work/repo/'],
+    ]
+    for (const [title, later] of SAME) {
+      test(`${title} keeps the shorter command, checked once and run`, async () => {
+        const seen = await run([bash(WRITTEN)], readings(later))
+        expect(seen.checked.map(entry => entry.input.command)).toEqual(['git add .'])
+        expect(seen.ran.map(entry => entry.command)).toEqual(['git add .'])
+      })
+    }
+
+    const MOVED: [string, string | Error][] = [
+      ['a directory that differs', '/work/repo/sub'],
+      ['a second reading that rejects', new Error('no session')],
+      ['an empty second reading', ''],
+    ]
+    for (const [title, later] of MOVED) {
+      test(`${title} sends the command as written back to the verdict, and runs it on that allow`, async () => {
+        const seen = await run([bash(WRITTEN)], readings(later))
+        expect(seen.checked.map(entry => entry.input.command)).toEqual(['git add .', WRITTEN])
+        expect(seen.ran.map(entry => entry.command)).toEqual([WRITTEN])
+        expect(seen.answers[0]).toEqual({ id: 1, ok: true, text: 'ran' })
+      })
+
+      test(`${title} refuses with the engine's reason and the direct-call hint when the written command is asked about`, async () => {
+        const seen = await run([bash(WRITTEN)], readings(later), async input =>
+          commandOf(input) === WRITTEN ? { decision: 'ask', reason: REFUSED } : { decision: 'allow' },
+        )
+        expect(seen.checked.map(entry => entry.input.command)).toEqual(['git add .', WRITTEN])
+        expect(seen.ran).toEqual([])
+        expect(String(seen.answers[0]?.error)).toContain(`Bash: ${REFUSED} It did not run.`)
+      })
+
+      test(`${title} refuses when the written command is denied`, async () => {
+        const seen = await run([bash(WRITTEN)], readings(later), async input =>
+          commandOf(input) === WRITTEN ? { decision: 'deny', reason: 'blocked' } : { decision: 'allow' },
+        )
+        expect(seen.ran).toEqual([])
+        expect(String(seen.answers[0]?.error)).toBe('Bash: blocked')
+      })
+    }
+
+    for (const decision of ['ask', 'deny'] as const) {
+      test(`a first ${decision} verdict reads the directory once and runs nothing`, async () => {
+        const seen = await run([bash(WRITTEN)], readings('/work/repo/sub'), async () => ({ decision, reason: 'no' }))
+        expect(seen.reads).toBe(1)
+        expect(seen.checked).toHaveLength(1)
+        expect(seen.ran).toEqual([])
+      })
+    }
+
+    test('a command that was not rewritten reads the directory once', async () => {
+      const seen = await run([bash('git -C /work/other add .')], readings('/work/repo/sub'))
+      expect(seen.reads).toBe(1)
+      expect(seen.ran.map(entry => entry.command)).toEqual(['git -C /work/other add .'])
+    })
+
+    test('a rewritten command reads the directory twice, before and after the verdict', async () => {
+      const seen = await run([bash(WRITTEN)], readings('/work/repo'))
+      expect(seen.reads).toBe(2)
+    })
+  })
+
+  test('the progress entry published for the call keeps the label of the command as the script wrote it', async () => {
+    const seen = await run([bash('git -C /work/repo status')], inSession)
+    expect(seen.checked[0]?.input.command).toBe('git status')
+    expect(seen.runs[0]?.calls.map(item => item.label)).toEqual(['git -C /work/repo status'])
+  })
+
+  test('with a dialog the question and the consent name the command that is checked and run', async () => {
+    const questions: string[] = []
+    const seen = await run(
+      [bash('git -C /work/repo status')],
+      inSession,
+      async () => ({ decision: 'ask', reason: 'not granted' }),
+      async question => {
+        questions.push(question)
+        return 'Allow'
+      },
+    )
+    expect(questions).toHaveLength(1)
+    expect(questions[0]).toContain('Bash {"command":"git status"}')
+    expect(questions[0]).not.toContain('-C')
+    expect(seen.ran).toHaveLength(1)
+    expect(seen.ran[0]?.command).toBe('git status')
+    expect(String(seen.ran[0]?.consent)).toContain('Bash {"command":"git status"}')
+  })
+})
+
+describe('the temporary directory the bridge reads from the Bash tool', () => {
+  const COMMAND = 'printenv TMPDIR'
+  type ToolResult = Awaited<ReturnType<BridgeHost['callTool']>>
+  type Setup = {
+    verdict?: BridgeHost['checkTool']
+    printenv?: () => ToolResult
+    ask?: BridgeHost['ask']
+    session?: TmpdirState
+  }
+  const printed = (text: string) => (): ToolResult => ({ result: 'unused', text }) as ToolResult
+
+  /** One run through a typed host; the host keeps what it learns in `session`, as the hook does for the session. */
+  async function run(setup: Setup = {}) {
+    const seen = {
+      checked: [] as { tool: string; input: Record<string, unknown> }[],
+      ran: [] as Record<string, unknown>[],
+      asked: [] as string[],
+      requests: [] as Record<string, unknown>[],
+      session: setup.session ?? ({ kind: 'unasked' } as TmpdirState),
+      get kept(): string | undefined {
+        return this.session.kind === 'known' ? this.session.value : undefined
+      },
+      runs: [] as CodemodeRun[],
+      error: '',
+    }
+    const host: BridgeHost = {
+      pluginRoot: '/plugin',
+      nodeCommand: 'node',
+      spawn: ((request: { input?: string }) =>
+        (async function* () {
+          seen.requests.push(JSON.parse(request.input ?? '{}') as Record<string, unknown>)
+          yield { stream: 'stdout' as const, text: listening }
+          yield { stream: 'stdout' as const, text: failedDone('stop') }
+          return { code: 0, signal: null }
+        })()) as unknown as BridgeHost['spawn'],
+      checkTool: async input => {
+        seen.checked.push({ tool: input.tool, input: { ...(input.input as Record<string, unknown>) } })
+        return (setup.verdict ?? (async () => ({ decision: 'allow' as const })))(input)
+      },
+      cwd: async () => '/work',
+      callTool: async input => {
+        seen.ran.push({ ...input })
+        return (setup.printenv ?? printed('/tmp/claude-1000\n'))()
+      },
+      ...(setup.ask === undefined
+        ? {}
+        : {
+            ask: async (question: string, options: readonly string[]) => {
+              seen.asked.push(question)
+              return (setup.ask as NonNullable<BridgeHost['ask']>)(question, options)
+            },
+          }),
+      listTools: async () => [],
+      post: async () => ({ status: 204, ok: true, headers: {}, text: '' }),
+      publish: async change => {
+        seen.runs = change(seen.runs)
+      },
+      now: async () => 1_000,
+      sleep: async () => undefined,
+      tmpdir: () => seen.session,
+      keepTmpdir: answer => {
+        seen.session = answer
+      },
+    }
+    const outcome = await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
+    seen.error = outcome.ok ? '' : outcome.error
+    return seen
+  }
+
+  const NO_VALUE = { checked: 1, ran: 1 }
+
+  test('an allowed read is the value the run request carries, and the verdict saw exactly that command', async () => {
+    const seen = await run()
+    expect(seen.checked).toEqual([{ tool: 'Bash', input: { command: COMMAND } }])
+    expect(seen.ran).toEqual([{ tool: 'Bash', command: COMMAND }])
+    expect(seen.requests[0]?.tmpdir).toBe('/tmp/claude-1000')
+    expect(seen.kept).toBe('/tmp/claude-1000')
+  })
+
+  test('an ask verdict with a dialog host makes no call, opens no dialog and sends no value', async () => {
+    const seen = await run({ verdict: async () => ({ decision: 'ask', reason: 'not granted' }), ask: async () => 'Allow' })
+    expect(seen.checked).toHaveLength(1)
+    expect(seen.ran).toEqual([])
+    expect(seen.asked).toEqual([])
+    expect(seen.requests).toHaveLength(1)
+    expect('tmpdir' in (seen.requests[0] ?? {})).toBe(false)
+    expect(seen.session).toEqual({ kind: 'unasked' })
+    expect(seen.error).toBe('stop')
+  })
+
+  const REFUSED: [string, Setup][] = [
+    ['a deny verdict', { verdict: async () => ({ decision: 'deny', reason: 'blocked' }) }],
+    [
+      'a verdict that rejects',
+      {
+        verdict: async () => {
+          throw new Error('the check failed')
+        },
+      },
+    ],
+    ['a call that answers deny', { printenv: () => ({ deny: 'a hook refused it' }) as ToolResult }],
+    [
+      'a call that throws',
+      {
+        printenv: () => {
+          throw new Error('the tool is gone')
+        },
+      },
+    ],
+  ]
+  for (const [title, setup] of REFUSED) {
+    test(`${title} leaves the value out, keeps nothing and lets the script run`, async () => {
+      const seen = await run(setup)
+      expect(seen.requests).toHaveLength(1)
+      expect('tmpdir' in (seen.requests[0] ?? {})).toBe(false)
+      expect(seen.session).toEqual({ kind: 'unasked' })
+      expect(seen.error).toBe('stop')
+      expect(seen.checked.length).toBe(NO_VALUE.checked)
+    })
+  }
+
+  const OUTPUTS: [string, string | undefined][] = [
+    ['/tmp/x', '/tmp/x'],
+    ['/tmp/x\n', '/tmp/x'],
+    [`/${'a'.repeat(4095)}`, `/${'a'.repeat(4095)}`],
+    [`/${'a'.repeat(4096)}`, undefined],
+    ['', undefined],
+    ['\n', undefined],
+    ['tmp/x', undefined],
+    ['/tmp/x\n/tmp/y', undefined],
+    ['/tmp/x\n\n', undefined],
+    ['/tmp/x\r\n', undefined],
+    ['/tmp/a\rb', undefined],
+    ['/tmp/a\tb', undefined],
+    ['/tmp/a\u001bb', undefined],
+    ['/tmp/a\u007fb', undefined],
+    ['/tmp/with space', '/tmp/with space'],
+  ]
+  for (const [output, expected] of OUTPUTS) {
+    test(`the output ${JSON.stringify(output.length > 40 ? `${output.slice(0, 12)}...(${output.length} characters)` : output)} gives ${expected === undefined ? 'no value' : 'the value as is'}`, async () => {
+      const seen = await run({ printenv: printed(output) })
+      expect(seen.requests[0]?.tmpdir).toBe(expected)
+      expect(seen.kept).toBe(expected)
+    })
+  }
+
+  const ALLOWED_WITHOUT_VALUE: [string, Setup][] = [
+    ['a call that answers an error', { printenv: () => ({ result: 'unused', isError: true, text: '/tmp/x' }) as ToolResult }],
+    ['a call that errors with no output', { printenv: () => ({ result: 'unused', isError: true, text: '' }) as ToolResult }],
+    ['a done result with no output', { printenv: printed('') }],
+    ['a done result with a relative path', { printenv: printed('tmp/x\n') }],
+  ]
+  for (const [title, setup] of ALLOWED_WITHOUT_VALUE) {
+    test(`${title} is remembered as asked with no value`, async () => {
+      const seen = await run(setup)
+      expect(seen.requests).toHaveLength(1)
+      expect('tmpdir' in (seen.requests[0] ?? {})).toBe(false)
+      expect(seen.session).toEqual({ kind: 'none' })
+      expect(seen.error).toBe('stop')
+    })
+  }
+
+  test('a session that answered none makes no verdict, no call and no row, and sends no value', async () => {
+    const seen = await run({ session: { kind: 'none' } })
+    expect(seen.checked).toEqual([])
+    expect(seen.ran).toEqual([])
+    expect(seen.runs[0]?.calls).toEqual([])
+    expect('tmpdir' in (seen.requests[0] ?? {})).toBe(false)
+    expect(seen.session).toEqual({ kind: 'none' })
+  })
+
+  test('a value already kept is sent without a verdict or a call', async () => {
+    const seen = await run({ session: { kind: 'known', value: '/tmp/kept' } })
+    expect(seen.checked).toEqual([])
+    expect(seen.ran).toEqual([])
+    expect(seen.requests[0]?.tmpdir).toBe('/tmp/kept')
+  })
+
+  test('the run publishes the read as one Bash entry in its final state, and the failure ledger leaves it out', async () => {
+    const seen = await run()
+    expect(seen.runs[0]?.calls).toHaveLength(1)
+    expect(seen.runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: COMMAND, state: 'done' })
+    expect(seen.runs[0]?.calls[0]?.endedAt).toBeDefined()
+    expect(seen.error).toBe('stop')
+  })
+
+  test('a read the call refused is published as denied, and one that errored as failed', async () => {
+    const denied = await run({ printenv: () => ({ deny: 'a hook refused it' }) as ToolResult })
+    expect(denied.runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: COMMAND, state: 'denied' })
+    const errored = await run({ printenv: () => ({ result: 'unused', isError: true, text: 'boom' }) as ToolResult })
+    expect(errored.runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: COMMAND, state: 'failed' })
+  })
+
+  test('a verdict that is not allow publishes no entry', async () => {
+    const seen = await run({ verdict: async () => ({ decision: 'ask' }) })
+    expect(seen.runs[0]?.calls).toEqual([])
+  })
+})
+
+describe('the temporary directory a session learns once', () => {
+  const printenvTmpdir = (_tool: string, input: Record<string, unknown>): boolean => input.command === 'printenv TMPDIR'
+  const sentValue = (stand: StandIn, index: number): unknown => JSON.parse(stand.spawned[index]?.input ?? '{}').tmpdir
+  const askedPrintenv = (stand: StandIn): number => stand.bashInputs.filter(input => input.command === 'printenv TMPDIR').length
+
+  function standInSession(on: On): void {
+    on('tool.register', (_$, e) => ({ value: { tool: `mcp__codemode__${e.name}` } }))
+    on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  }
+
+  test('two codemode calls in one session read it once and both carry it', async ($, on) => {
+    standInSession(on)
+    const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/claude-1000\n' })
+    await startSession($)
+    await callCodemode($)
+    const checksAfterFirst = stand.checks.length
+    expect(checksAfterFirst).toBeGreaterThan(0)
+    await callCodemode($)
+    expect(askedPrintenv(stand)).toBe(1)
+    expect(stand.checks).toHaveLength(checksAfterFirst)
+    expect(sentValue(stand, 0)).toBe('/tmp/claude-1000')
+    expect(sentValue(stand, 1)).toBe('/tmp/claude-1000')
+  })
+
+  test('a first call refused and a second allowed: the second learns it', async ($, on) => {
+    standInSession(on)
+    let isAllowed = false
+    const stand = standIn(on, {
+      pieces: [listening, done('ok')],
+      readsTmpdir: true,
+      bashText: () => '/tmp/claude-1000\n',
+      verdict: (_tool, input) => (printenvTmpdir('', input) && !isAllowed ? { decision: 'deny' } : { decision: 'allow' }),
+    })
+    await startSession($)
+    await callCodemode($)
+    isAllowed = true
+    await callCodemode($)
+    expect(sentValue(stand, 0)).toBeUndefined()
+    expect(sentValue(stand, 1)).toBe('/tmp/claude-1000')
+    expect(askedPrintenv(stand)).toBe(1)
+  })
+
+  test('an allowed read that errors is not made again, draws no second row, and a new session start reads again', async ($, on) => {
+    standInSession(on)
+    const stored = standInState(on)
+    mock.clock(on, { now: 1_000 })
+    let isBroken = true
+    const stand = standIn(on, {
+      pieces: [listening, done('ok')],
+      readsTmpdir: true,
+      printenv: () => (isBroken ? { result: 'unused', isError: true, text: '' } : { result: 'unused', text: '/tmp/second\n' }),
+    })
+    await startSession($)
+    await $.tool.call({ tool: CODEMODE, code: 'first', tool_use_id: 'run-a' })
+    const checksAfterFirst = stand.checks.length
+    await $.tool.call({ tool: CODEMODE, code: 'second', tool_use_id: 'run-b' })
+    expect(askedPrintenv(stand)).toBe(1)
+    expect(stand.checks).toHaveLength(checksAfterFirst)
+    expect(sentValue(stand, 0)).toBeUndefined()
+    expect(sentValue(stand, 1)).toBeUndefined()
+    const runs = stored() as CodemodeRun[]
+    expect(runs[0]?.calls).toHaveLength(1)
+    expect(runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: 'printenv TMPDIR', state: 'failed' })
+    expect(runs[1]?.calls).toEqual([])
+    isBroken = false
+    await startSession($)
+    await callCodemode($)
+    expect(askedPrintenv(stand)).toBe(2)
+    expect(sentValue(stand, 2)).toBe('/tmp/second')
+  })
+
+  test('an allowed read with an unacceptable output is not made again', async ($, on) => {
+    standInSession(on)
+    const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '' })
+    await startSession($)
+    await callCodemode($)
+    const checksAfterFirst = stand.checks.length
+    await callCodemode($)
+    expect(askedPrintenv(stand)).toBe(1)
+    expect(stand.checks).toHaveLength(checksAfterFirst)
+    expect(sentValue(stand, 1)).toBeUndefined()
+  })
+
+  const NOT_REMEMBERED: [string, Partial<Plan>][] = [
+    ['a verdict ask', { verdict: (_tool, input) => (printenvTmpdir('', input) ? { decision: 'ask' } : { decision: 'allow' }) }],
+    ['a verdict deny', { verdict: (_tool, input) => (printenvTmpdir('', input) ? { decision: 'deny' } : { decision: 'allow' }) }],
+    [
+      'a check that rejects',
+      {
+        verdict: (_tool, input) => {
+          if (printenvTmpdir('', input)) throw new Error('the check failed')
+          return { decision: 'allow' }
+        },
+      },
+    ],
+    ['a deny result from a hook', { printenv: () => ({ deny: 'a hook refused it' }) }],
+    [
+      'a call that throws',
+      {
+        printenv: () => {
+          throw new Error('the tool is gone')
+        },
+      },
+    ],
+  ]
+  for (const [title, extra] of NOT_REMEMBERED) {
+    test(`${title} is asked again by the next call`, async ($, on) => {
+      standInSession(on)
+      const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/x\n', ...extra })
+      await startSession($)
+      await callCodemode($)
+      const checksAfterFirst = stand.checks.length
+      await callCodemode($)
+      expect(stand.checks.length).toBeGreaterThan(checksAfterFirst)
+    })
+  }
+
+  test('a new session start asks again', async ($, on) => {
+    standInSession(on)
+    let directory = '/tmp/first'
+    const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => `${directory}\n` })
+    await startSession($)
+    await callCodemode($)
+    directory = '/tmp/second'
+    await startSession($)
+    await callCodemode($)
+    expect(askedPrintenv(stand)).toBe(2)
+    expect(sentValue(stand, 0)).toBe('/tmp/first')
+    expect(sentValue(stand, 1)).toBe('/tmp/second')
+  })
+
+  test('the published progress holds one entry for the read, on the run that made it', async ($, on) => {
+    standInSession(on)
+    const stored = standInState(on)
+    mock.clock(on, { now: 1_000 })
+    standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/claude-1000\n' })
+    await startSession($)
+    await $.tool.call({ tool: CODEMODE, code: 'first', tool_use_id: 'run-a' })
+    await $.tool.call({ tool: CODEMODE, code: 'second', tool_use_id: 'run-b' })
+    const runs = stored() as CodemodeRun[]
+    expect(runs.map(run => run.id)).toEqual(['run-a', 'run-b'])
+    expect(runs[0]?.calls).toHaveLength(1)
+    expect(runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: 'printenv TMPDIR', state: 'done' })
+    expect(runs[0]?.calls[0]?.endedAt).toBeDefined()
+    expect(runs[1]?.calls).toEqual([])
+  })
+
+  test('the failure ledger of a failed script lists its own calls and not the read', async ($, on) => {
+    standInSession(on)
+    standIn(on, {
+      pieces: [listening, echoCall(1, 'one'), { waitForPosts: 1 }, failedDone('boom')],
+      readsTmpdir: true,
+      bashText: command => (command === 'printenv TMPDIR' ? '/tmp/claude-1000\n' : command.replace(/^echo /, '')),
+    })
+    await startSession($)
+    const reply = await callCodemode($)
+    expect(reply.deny).toBe(`boom\n\n${SECTION}\n${echoLine(1, 'one')}`)
   })
 })

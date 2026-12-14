@@ -12,7 +12,7 @@ import type {
   ToolInfo,
 } from 'claude-code'
 
-import { ANSWER_PATH, CODEMODE_TOOL_ID, isExposedTool, parseChildMessage } from '../shared/protocol.ts'
+import { ANSWER_PATH, CODEMODE_TOOL_ID, isExposedTool, isTmpdir, parseChildMessage } from '../shared/protocol.ts'
 import type { CallAnswer, ChildMessage, McpTool, RunRequest } from '../shared/protocol.ts'
 import type { CodemodeCall, CodemodeCallState, CodemodeRun } from '../types/index.d.ts'
 
@@ -27,6 +27,8 @@ export type BridgeHost = {
   spawn: (request: ProcessSpawnRequest) => HookStream<ProcessSpawnChunk, ProcessSpawnResult>
   /** The engine's permission verdict for a call, asked without running it. */
   checkTool: (input: ToolCheckArgs) => Promise<ToolCheckResult>
+  /** The directory the session runs in now, absolute; a nested `cd` moves it, so it is read at each call. */
+  cwd: () => Promise<string>
   /**
    * The engine's own question dialog, resolving to the chosen label and rejecting when dismissed or when no one can be
    * asked. Absent, an `ask` verdict is refused; present, the user's press decides it.
@@ -41,7 +43,17 @@ export type BridgeHost = {
   now: () => Promise<number>
   /** Resolves after `ms` milliseconds; the hooks loader gives a module no timer of its own. */
   sleep: (ms: number) => Promise<void>
+  /** What the session knows of the Bash tool's temporary directory. */
+  tmpdir?: () => TmpdirState
+  /** Keeps what a read learned for the session. With `tmpdir`, it lets the bridge read at all. */
+  keepTmpdir?: (answer: TmpdirAnswer) => void
 }
+
+/** The session's knowledge of the Bash tool's temporary directory: `known` holds the value, `none` is an allowed read that gave none. */
+export type TmpdirAnswer = { kind: 'known'; value: string } | { kind: 'none' }
+
+/** `unasked` until a read is allowed and completes, then the answer it gave. */
+export type TmpdirState = { kind: 'unasked' } | TmpdirAnswer
 
 /**
  * How long a failed run waits for the child's closing line, so a script error is not lost to a late-answer failure,
@@ -81,12 +93,15 @@ const LINE_BREAKS = new RegExp('[\\r\\n\\u0085\\u2028\\u2029]')
 const MCP_TOOL_PREFIX = 'mcp__'
 
 /**
- * A Bash command the permission rules would ask about often passes once written without `cd`, pipes or redirections.
- * Git stays in the session's directory: no allow rule covers `git -C`, as a wildcard there would also match
- * `git -C x -c core.fsmonitor=<program> status`, which runs a program.
+ * What a refused Bash call is told it may do instead. The refusal's cause is the engine's, and its wording changes
+ * between builds, so one fixed sentence names what is refused there and the rewrite of each: a shell variable, a loop
+ * or `$(…)` (moved to JavaScript), a relative path after a `cd` (an absolute path), a redirection into a project file
+ * (`tools.Write`), git in another checkout and a command no allow rule covers (the direct call). Pipes, `&&` and
+ * redirections such as `2>&1` are not refused, so the sentence says they are fine. A `cd` into the session's own
+ * directory also runs, but it moves the session's directory, so the sentence does not recommend it.
  */
 const BASH_REWRITE_HINT =
-  "It may also run inside codemode if rewritten as one command without `cd <dir> &&`, pipes or redirections such as `2>&1`, with absolute paths, and with git run in the session's directory without `-C`."
+  "Inside codemode a Bash command runs when an allow rule covers it; pipes, `&&` and redirections such as `2>&1` are fine. To run it there, move a shell variable, a loop or `$(…)` to JavaScript and interpolate the value into the command, name files by absolute path instead of `cd`, and write a project file with `tools.Write` instead of a redirection. Git in another checkout, or a command no allow rule covers, is the direct call."
 
 /**
  * What the model is told after a refused `ask`: the call did not run, and the same call made directly goes to the
@@ -96,6 +111,38 @@ function directCallHint(tool: string): string {
   const load = tool.startsWith(MCP_TOOL_PREFIX) ? `Load its arguments with ToolSearch \`select:${tool}\`, then make` : 'You may make'
   const direct = `It did not run. ${load} the same call directly, outside codemode, where the session's permission mode decides it.`
   return tool === 'Bash' ? `${direct} ${BASH_REWRITE_HINT}` : direct
+}
+
+/**
+ * The one command shape rewritten: `git -C <path> <rest>` at the very start, the path bare or in one pair of matching
+ * quotes, and a rest that neither starts with an operator, a comment or a backslash nor opens a second `-C`. A path with
+ * an expansion, a glob (`^` is one under zsh's extended globbing) or a backslash matches no form, so it stays as written.
+ */
+const LEADING_GIT_C =
+  /^git +-C +(?:'([^'\n]*)'|"([^"$`\\!\n]*)"|([^\s'"\\$`;&|<>()*?[\]{}~!#^]+)) +(?!-C)([^\s;&|<>()#\\][\s\S]*)$/
+
+function withoutTrailingSlashes(path: string): string {
+  let end = path.length
+  while (end > 0 && path[end - 1] === '/') end -= 1
+  return path.slice(0, end)
+}
+
+/**
+ * The command without its leading `git -C <directory>` pair when that path is the session's directory. `git X` already
+ * runs in that directory, so the shorter command is the same one and the engine can judge it by its own rules. The
+ * compare is the literal path, trailing slashes aside: no resolution, no symlinks, no `..`.
+ *
+ * @param {string} command - The Bash command as the script wrote it.
+ * @param {string} directory - The session's current directory, absolute.
+ * @returns {string} `git <rest>` when the shape and the directory match; otherwise `command` itself.
+ */
+export function withoutSessionGitC(command: string, directory: string): string {
+  const session = withoutTrailingSlashes(directory)
+  if (!directory.startsWith('/') || session === '') return command
+  const match = LEADING_GIT_C.exec(command)
+  if (match === null) return command
+  const path = match[1] ?? match[2] ?? match[3] ?? ''
+  return withoutTrailingSlashes(path) === session ? `git ${match[4] ?? ''}` : command
 }
 
 function cut(line: string, limit: number, mark = '…'): string {
@@ -377,9 +424,10 @@ export class CodemodeBridge {
   /** `runId` is the codemode call's tool_use_id, the key its transcript row draws from. */
   async run(code: string, runId: string): Promise<CodemodeOutcome> {
     const mcpTools = await this.connectedMcpTools()
-    const request: RunRequest = { code, timeoutMs: this.timeoutMs, mcpTools }
     const tracker = new RunTracker(this.host, runId)
     await tracker.begin(code)
+    const tmpdir = await this.sessionTmpdir(tracker)
+    const request: RunRequest = { code, timeoutMs: this.timeoutMs, mcpTools, ...(tmpdir === undefined ? {} : { tmpdir }) }
     const state = newRunState(tracker, new Set(mcpTools.map(tool => tool.name)))
     const exit = await this.readChild(JSON.stringify(request), state)
     await this.awaitAnswers(state)
@@ -399,6 +447,53 @@ export class CodemodeBridge {
       return
     }
     await Promise.race([settled, this.host.sleep(CLOSING_GRACE_MS).catch(() => undefined)])
+  }
+
+  /**
+   * The Bash tool's temporary directory for this run's script. The session reads it by running `printenv TMPDIR`
+   * through the Bash tool, and only when the engine's verdict on that command is `allow`: no dialog is opened and no
+   * other route is taken. A read the tool answered, with or without a value, settles the session's answer and is not
+   * made again; a verdict that is not `allow`, a refusal by a hook or a failure to ask or call leaves the session
+   * unasked. Nothing here fails the run.
+   *
+   * @param {RunTracker} tracker - Draws the read in the run's progress when it is made.
+   * @returns {Promise<string | undefined>} The kept or newly learned directory, or `undefined`.
+   */
+  private async sessionTmpdir(tracker: RunTracker): Promise<string | undefined> {
+    const { tmpdir, keepTmpdir } = this.host
+    if (tmpdir === undefined || keepTmpdir === undefined) return undefined
+    try {
+      const state = tmpdir()
+      if (state.kind !== 'unasked') return state.kind === 'known' ? state.value : undefined
+      const answer = await this.readTmpdir(tracker)
+      if (answer === undefined) return undefined
+      keepTmpdir(answer)
+      return answer.kind === 'known' ? answer.value : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** The answer of an allowed read the tool completed, or `undefined` when the read was not allowed or did not complete. */
+  private async readTmpdir(tracker: RunTracker): Promise<TmpdirAnswer | undefined> {
+    const verdict = await this.host.checkTool({ tool: 'Bash', input: { command: TMPDIR_COMMAND } })
+    if (verdict.decision !== 'allow') return undefined
+    // The child's own calls start at 1, so this call never shares an id with one of the script's.
+    const read: CallMessage = { type: 'call', id: 0, tool: 'Bash', input: { command: TMPDIR_COMMAND } }
+    await tracker.startCall(read)
+    const settled = await this.callTmpdirRead(read)
+    await tracker.settleCall(read.id, settled)
+    if (settled.state === 'denied' || settled.unknown === true) return undefined
+    const value = settled.answer.ok ? tmpdirFrom(settled.answer.text) : undefined
+    return value === undefined ? { kind: 'none' } : { kind: 'known', value }
+  }
+
+  private async callTmpdirRead(read: CallMessage): Promise<Settled> {
+    try {
+      return settledResult(read, await this.host.callTool({ tool: 'Bash', command: TMPDIR_COMMAND } as ToolCallArgs))
+    } catch (error) {
+      return thrownOutcome(read.id, read.tool, error)
+    }
   }
 
   /** A list that cannot be read leaves the script with the built-ins; the model is told nothing new. */
@@ -553,31 +648,82 @@ export class CodemodeBridge {
     return { ok: true, consent: { consent: `The user pressed "${APPROVE_LABEL}" on the codemode question to run ${shown}` } }
   }
 
+  /**
+   * The input of a Bash call whose command leads with `git -C <the session's directory>`, with that pair dropped. The
+   * directory is read only for a command that starts with `git `, and a directory that cannot be read changes nothing.
+   *
+   * @param {string} tool - The tool the script calls.
+   * @param {Record<string, unknown>} input - The script's arguments, reserved keys removed.
+   * @returns {Promise<{ input: Record<string, unknown>; directory: string } | undefined>} The shorter input with the
+   *   directory it was judged against, or `undefined` when the command stays as written.
+   */
+  private async inSessionDirectory(
+    tool: string,
+    input: Record<string, unknown>,
+  ): Promise<{ input: Record<string, unknown>; directory: string } | undefined> {
+    const command = input.command
+    if (tool !== 'Bash' || typeof command !== 'string' || !command.startsWith('git ')) return undefined
+    try {
+      const directory = await this.host.cwd()
+      if (typeof directory !== 'string') return undefined
+      const shorter = withoutSessionGitC(command, directory)
+      return shorter === command ? undefined : { input: { ...input, command: shorter }, directory }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Whether the session's directory is no longer `before`: a sibling nested call may have moved it while the verdict or a
+   * dialog was pending. A reading that fails counts as moved, so the command as written is the one decided.
+   */
+  private async movedFrom(before: string): Promise<boolean> {
+    try {
+      const now = await this.host.cwd()
+      return typeof now !== 'string' || withoutTrailingSlashes(now) !== withoutTrailingSlashes(before)
+    } catch {
+      return true
+    }
+  }
+
+  /**
+   * The verdict for the input that will run. The engine judges the command that runs, so a `git -C <session directory>`
+   * rewrite reaches the check and the call alike; when the directory moved since it was read, the shorter command would
+   * run somewhere else than the one written names, so the command as written is decided and run instead.
+   *
+   * @param {string} tool - The tool the script calls.
+   * @param {Record<string, unknown>} written - The script's arguments, reserved keys removed.
+   * @param {RunState} state - The run the call belongs to.
+   * @returns {Promise<{ input: Record<string, unknown>; permit: Permit }>} The input to run and the engine's decision on it.
+   */
+  private async decide(
+    tool: string,
+    written: Record<string, unknown>,
+    state: RunState,
+  ): Promise<{ input: Record<string, unknown>; permit: Permit }> {
+    const shorter = await this.inSessionDirectory(tool, written)
+    if (shorter === undefined) return { input: written, permit: await this.permit(tool, written, state) }
+    // The engine's own decision chain says whether the call may run; a plugin's call does not apply the session's rules itself.
+    const permit = await this.permit(tool, shorter.input, state)
+    if (!permit.ok || !(await this.movedFrom(shorter.directory))) return { input: shorter.input, permit }
+    return { input: written, permit: await this.permit(tool, written, state) }
+  }
+
   private async execute(call: CallMessage, mcpNames: ReadonlySet<string>, state: RunState): Promise<Settled> {
     const refused = (reason: string): Settled => ({
       answer: { id: call.id, ok: false, error: reason },
       state: 'denied',
       reason,
     })
-    const failed = (reason: string): Settled => ({
-      answer: { id: call.id, ok: false, error: reason },
-      state: 'failed',
-      reason,
-    })
     if (!isExposedTool(call.tool) && !mcpNames.has(call.tool)) return refused(`tool ${call.tool} is not available to codemode scripts`)
-    const input = Object.fromEntries(
+    const filtered = Object.fromEntries(
       Object.entries(call.input).filter(([key]) => !RESERVED_KEYS.includes(key)),
     )
-    // The engine's own decision chain says whether the call may run; a plugin's call does not apply the session's rules itself.
-    const permit = await this.permit(call.tool, input, state)
+    const { input, permit } = await this.decide(call.tool, filtered, state)
     if (!permit.ok) return refused(permit.reason)
     try {
       // The tool's own schema validates the arguments; the script chose them.
-      const result = await this.host.callTool({ ...input, ...permit.consent, tool: call.tool } as ToolCallArgs)
-      if (result.deny !== undefined) return refused(result.deny)
-      if (result.isError === true) return failed(result.text ?? `${call.tool} failed`)
-      const answer = { id: call.id, ok: true as const, text: result.text ?? '' }
-      return result.isReadOnly === true ? { answer, state: 'done', readOnly: true } : { answer, state: 'done' }
+      return settledResult(call, await this.host.callTool({ ...input, ...permit.consent, tool: call.tool } as ToolCallArgs))
     } catch (error) {
       return thrownOutcome(call.id, call.tool, error)
     }
@@ -608,6 +754,26 @@ function withLedger(text: string, ledger: CallLedger): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** How a nested call ended, from what the tool answered: a hook's refusal is denied, an error result is failed. */
+function settledResult(call: Pick<CallMessage, 'id' | 'tool'>, result: ToolCallResult): Settled {
+  if (result.deny !== undefined) return { answer: { id: call.id, ok: false, error: result.deny }, state: 'denied', reason: result.deny }
+  if (result.isError === true) {
+    const reason = result.text ?? `${call.tool} failed`
+    return { answer: { id: call.id, ok: false, error: reason }, state: 'failed', reason }
+  }
+  const answer = { id: call.id, ok: true as const, text: result.text ?? '' }
+  return result.isReadOnly === true ? { answer, state: 'done', readOnly: true } : { answer, state: 'done' }
+}
+
+/** The command that prints the Bash tool's temporary directory, which the mod's environment does not hold. */
+const TMPDIR_COMMAND = 'printenv TMPDIR'
+
+/** The directory `printenv` printed: one trailing newline dropped, then one acceptable line; anything else is no value. */
+function tmpdirFrom(output: string): string | undefined {
+  const value = output.endsWith('\n') ? output.slice(0, -1) : output
+  return isTmpdir(value) ? value : undefined
 }
 
 export function thrownOutcome(id: number, tool: string, error: unknown): Settled {

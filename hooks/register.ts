@@ -2,6 +2,7 @@ import { atom, update } from 'claude-code'
 import type { Register, ToolInfo } from 'claude-code'
 
 import { CodemodeBridge } from './bridge.ts'
+import type { TmpdirState } from './bridge.ts'
 import { BASH_NOTE, GUIDELINE, codeDescription, describeCodemode } from './describe.ts'
 import { exposureSync, registerExposure, withoutHidden } from './expose.ts'
 import { readExposure } from './exposure.ts'
@@ -38,6 +39,10 @@ async function readCodeText(list: ListTools): Promise<string | undefined> {
   }
 }
 
+// What the session knows of the Bash tool's temporary directory, cleared at each session start. Like `registeredText`
+// it is lost on a hot reload, which costs one more read of the same value.
+let sessionTmpdir: TmpdirState = { kind: 'unasked' }
+
 export const register: Register = (on, options) => {
   // Read first so a bad setting fails the load.
   const exposure = readExposure(options)
@@ -52,6 +57,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
+    sessionTmpdir = { kind: 'unasked' }
     const codeText = (await readCodeText(() => visibleTools(() => $.tool.list()))) ?? codeDescription()
     await $.tool.register({ name: TOOL_NAME, description: describeCodemode(), inputSchema: inputSchemaWith(codeText) })
     registeredText = codeText
@@ -94,6 +100,7 @@ export const register: Register = (on, options) => {
         nodeCommand,
         spawn: request => $.process.spawn(request),
         checkTool: input => $.tool.check(input),
+        cwd: () => $.session.cwd(),
         ...(askDialog ? { ask: (question: string, choices: readonly string[]) => $.ui.ask(question, choices) } : {}),
         callTool: input => $.tool.call(input),
         listTools: () => visibleTools(() => $.tool.list()),
@@ -103,6 +110,10 @@ export const register: Register = (on, options) => {
         },
         now: () => $.clock.now(),
         sleep: ms => $.clock.sleep(ms),
+        tmpdir: () => sessionTmpdir,
+        keepTmpdir: answer => {
+          sessionTmpdir = answer
+        },
       },
       SCRIPT_TIMEOUT_MS,
     )

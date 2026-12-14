@@ -88,11 +88,10 @@ fn session_start_carries_the_fact_with_the_bash_rewrite() {
         .as_str()
         .unwrap();
     assert!(text.contains("one codemode script"));
-    assert!(
-        text.contains(
-            "one command with absolute paths, without `cd <dir> &&`, pipes or redirections"
-        )
-    );
+    assert!(text.ends_with(
+        "A Bash call inside a script may use pipes, `&&` and redirections such as `2>&1`. Refused there, each with its rewrite: a shell variable, loop or `$(…)` (keep it in JavaScript), a relative path after a `cd` (use an absolute path), a redirection into a project file (use `tools.Write`), and git in another checkout or a command no allow rule covers (make the call directly)."
+    ));
+    assert!(!text.contains("a compound one is refused"));
 }
 
 #[test]

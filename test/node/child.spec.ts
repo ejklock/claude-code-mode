@@ -7,9 +7,11 @@ import { createInterface } from 'node:readline'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import { CodemodeSandbox } from '@earendil-works/pi-codemode'
+
 import { CodemodeBridge } from '../../hooks/bridge.ts'
 import type { BridgeHost, CodemodeOutcome } from '../../hooks/bridge.ts'
-import { ANSWER_PATH, EXPOSED_TOOLS, parseChildMessage, parseRunRequest } from '../../shared/protocol.ts'
+import { ANSWER_PATH, EXPOSED_TOOLS, parseChildMessage, parseRunRequest, scriptWithTmpdir } from '../../shared/protocol.ts'
 import type { CallAnswer, ChildMessage, McpTool, RunRequest } from '../../shared/protocol.ts'
 
 const CHILD = join(dirname(fileURLToPath(import.meta.url)), '../../child/main.ts')
@@ -61,10 +63,16 @@ function takeMessage(state: RunState, message: ChildMessage, answerer: Answerer,
 }
 
 /** With `holdCalls` set, the answers wait for that many calls, then go out newest first. */
-async function runChild(code: string, answerer: Answerer, holdCalls = 0, entry = CHILD): Promise<Outcome> {
+async function runChild(
+  code: string,
+  answerer: Answerer,
+  holdCalls = 0,
+  entry = CHILD,
+  tmpdir?: string,
+): Promise<Outcome> {
   const child = spawn('node', [entry], { stdio: ['pipe', 'pipe', 'inherit'] })
   const exited = new Promise<number | null>(resolve => child.on('close', resolve))
-  const run: RunRequest = { code, timeoutMs: 20_000 }
+  const run: RunRequest = { code, timeoutMs: 20_000, ...(tmpdir === undefined ? {} : { tmpdir }) }
   child.stdin.end(JSON.stringify(run))
 
   const state: RunState = { calls: [], answers: [], postedIds: [], socketPath: '', done: undefined }
@@ -379,6 +387,7 @@ const makeHost = (overrides: Partial<BridgeHost>): BridgeHost => ({
     throw new Error('this test gave the host no spawn')
   },
   checkTool: async () => ({ decision: 'allow' }),
+  cwd: async () => '/work',
   callTool: async () => ({ result: 'unused', text: 'FILE-BODY' }) as Awaited<ReturnType<BridgeHost['callTool']>>,
   listTools: async () => [],
   post: async () => {
@@ -611,5 +620,160 @@ describe('the codemode child started through its launcher on a supported Node.js
       [['Read', { file_path: '/a' }]],
     )
     assertCleanExit(outcome)
+  })
+})
+
+describe('the TMPDIR a script reads', () => {
+  const outputOf = (outcome: Outcome): string => (outcome.done.ok ? outcome.done.output : `failed: ${outcome.done.error}`)
+
+  it('is the string the request carries', async () => {
+    const outcome = await runChild('text(TMPDIR)', answerByTool, 0, CHILD, '/tmp/claude-1000')
+    assert.equal(outputOf(outcome), '/tmp/claude-1000')
+    assertCleanExit(outcome)
+  })
+
+  it('is undefined, not a ReferenceError, when the request has none', async () => {
+    const outcome = await runChild('text(String(TMPDIR))', answerByTool)
+    assert.equal(outputOf(outcome), 'undefined')
+    assertCleanExit(outcome)
+  })
+
+  it('arrives byte for byte when it holds a double quote, a backslash and a closing script tag', async () => {
+    const value = '/tmp/a"b\\c</script>d e'
+    const outcome = await runChild('text(TMPDIR)', answerByTool, 0, CHILD, value)
+    assert.equal(outputOf(outcome), value)
+    assertCleanExit(outcome)
+  })
+
+  it('may be shadowed by a declaration of the script itself', async () => {
+    const outcome = await runChild("const TMPDIR = 'mine'; text(TMPDIR)", answerByTool, 0, CHILD, '/tmp/claude-1000')
+    assert.equal(outputOf(outcome), 'mine')
+    const bare = await runChild("const TMPDIR = 'mine'; text(TMPDIR)", answerByTool)
+    assert.equal(outputOf(bare), 'mine')
+  })
+
+  it('ends a script that throws with its message and the output it printed first', async () => {
+    const script = "text('a')\ntext('b')\nthrow new Error('boom')"
+    const outcome = await runChild(script, answerByTool, 0, CHILD, '/tmp/claude-1000')
+    assert.equal(outcome.done.ok, false)
+    assert.equal(outcome.done.output, 'a\nb')
+    assert.match(outcome.done.ok ? '' : outcome.done.error, /boom/)
+  })
+
+  it('keeps the line of an error: the script the sandbox runs throws on line 3 as written', async () => {
+    const script = "text('a')\ntext('b')\nthrow new Error('boom')"
+    for (const tmpdir of ['/tmp/claude-1000', undefined]) {
+      const sandbox = new CodemodeSandbox({ tools: [], timeoutMs: 5_000 })
+      const result = await sandbox.execute(scriptWithTmpdir(script, tmpdir))
+      await sandbox.close()
+      assert.equal(result.ok, false)
+      const stack = result.ok || result.error.kind !== 'script' ? '' : (result.error.stack ?? '')
+      assert.match(stack, /codemode\.js:3:/)
+    }
+  })
+})
+
+describe('a leading strict directive in a script that reads TMPDIR', () => {
+  const errorOf = (outcome: Outcome): string => (outcome.done.ok ? `ran: ${outcome.done.output}` : outcome.done.error)
+  const STRICT_SCRIPTS: [string, string][] = [
+    ['single quotes', "'use strict'\nundeclared = 1"],
+    ['double quotes and a semicolon', '"use strict";\nundeclared = 1'],
+    ['leading spaces', "   'use strict'\nundeclared = 1"],
+    ['an empty first line', "\n'use strict'\nundeclared = 1"],
+    ['a semicolon after spaces', "  \"use strict\" ;\nundeclared = 1"],
+  ]
+  for (const [title, script] of STRICT_SCRIPTS) {
+    for (const tmpdir of ['/tmp/claude-1000', undefined]) {
+      it(`stays strict with ${title}, ${tmpdir === undefined ? 'without' : 'with'} a value`, async () => {
+        const outcome = await runChild(script, answerByTool, 0, CHILD, tmpdir)
+        assert.equal(outcome.done.ok, false)
+        assert.match(errorOf(outcome), /ReferenceError|undeclared is not defined/)
+        assert.match(errorOf(outcome), /undeclared/)
+        assertCleanExit(outcome)
+      })
+    }
+  }
+
+  it('still reads the value after the directive', async () => {
+    const outcome = await runChild("'use strict';\ntext(TMPDIR)", answerByTool, 0, CHILD, '/tmp/claude-1000')
+    assert.equal(outcome.done.ok ? outcome.done.output : errorOf(outcome), '/tmp/claude-1000')
+    const bare = await runChild('"use strict"\ntext(String(TMPDIR))', answerByTool)
+    assert.equal(bare.done.ok ? bare.done.output : errorOf(bare), 'undefined')
+  })
+
+  it('reads the value in a statement on the directive line', async () => {
+    const outcome = await runChild("'use strict'; text(TMPDIR)", answerByTool, 0, CHILD, '/tmp/claude-1000')
+    assert.equal(outcome.done.ok ? outcome.done.output : errorOf(outcome), '/tmp/claude-1000')
+  })
+
+  it('leaves a script without a directive sloppy, the assignment in front', async () => {
+    const outcome = await runChild('undeclared = 1\ntext(String(undeclared))', answerByTool, 0, CHILD, '/tmp/claude-1000')
+    assert.equal(outcome.done.ok ? outcome.done.output : errorOf(outcome), '1')
+  })
+
+  it('treats a first statement that only holds the words as before, with the assignment in front', () => {
+    for (const script of ["text('use strict')", "'use strict' + x", "'use strict'.length", "'use strict', 1"]) {
+      assert.equal(scriptWithTmpdir(script, '/tmp/a'), `globalThis.TMPDIR = "/tmp/a";${script}`)
+    }
+  })
+
+  it('puts the assignment right after the directive and moves no line', () => {
+    assert.equal(scriptWithTmpdir("'use strict'\nx", '/tmp/a'), `'use strict';globalThis.TMPDIR = "/tmp/a";\nx`)
+    assert.equal(scriptWithTmpdir('  "use strict";\nx', undefined), '  "use strict";globalThis.TMPDIR = undefined;\nx')
+    assert.equal(scriptWithTmpdir("'use strict'", '/tmp/a'), `'use strict';globalThis.TMPDIR = "/tmp/a";`)
+  })
+
+  it('keeps the assignment in front when the next line would continue the directive as an expression', () => {
+    for (const script of ["'use strict'\n(x)", "'use strict'\n  + x", "'use strict'\n.length", "'use strict' // note\nx"]) {
+      assert.equal(scriptWithTmpdir(script, '/tmp/a'), `globalThis.TMPDIR = "/tmp/a";${script}`)
+    }
+  })
+
+  it('keeps the line of an error on line 3 after a directive on line 1', async () => {
+    const script = "'use strict'\ntext('b')\nthrow new Error('boom')"
+    for (const tmpdir of ['/tmp/claude-1000', undefined]) {
+      const sandbox = new CodemodeSandbox({ tools: [], timeoutMs: 5_000 })
+      const result = await sandbox.execute(scriptWithTmpdir(script, tmpdir))
+      await sandbox.close()
+      assert.equal(result.ok, false)
+      const stack = result.ok || result.error.kind !== 'script' ? '' : (result.error.stack ?? '')
+      assert.match(stack, /codemode\.js:3:/)
+    }
+  })
+})
+
+describe('the run request parser reads the temporary directory defensively', () => {
+  const request = (tmpdir: unknown): string => JSON.stringify({ code: 'x', timeoutMs: 5, tmpdir })
+
+  it('keeps an absolute path as is, a space included', () => {
+    assert.deepEqual(parseRunRequest(request('/tmp/claude 1000')), {
+      code: 'x',
+      timeoutMs: 5,
+      mcpTools: [],
+      tmpdir: '/tmp/claude 1000',
+    })
+  })
+
+  it('leaves the key out of a request without one', () => {
+    assert.deepEqual(parseRunRequest(JSON.stringify({ code: 'x', timeoutMs: 5 })), { code: 'x', timeoutMs: 5, mcpTools: [] })
+  })
+
+  const malformed: [string, unknown][] = [
+    ['a number', 5],
+    ['an empty string', ''],
+    ['a relative path', 'relative'],
+    ['a path with a newline', '/tmp/a\nb'],
+    ['a path with a tab', '/tmp/a\tb'],
+    ['a path with an escape character', '/tmp/a\u001bb'],
+    ['a null', null],
+    ['a path over 4096 characters', `/${'a'.repeat(4096)}`],
+  ]
+  it('rejects each value that is not an absolute single-line path', () => {
+    const accepted = malformed.filter(([, value]) => parseRunRequest(request(value)) !== undefined)
+    assert.deepEqual(accepted.map(([title]) => title), [])
+  })
+
+  it('accepts a path of exactly 4096 characters', () => {
+    assert.notEqual(parseRunRequest(request(`/${'a'.repeat(4095)}`)), undefined)
   })
 })

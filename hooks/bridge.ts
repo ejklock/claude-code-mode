@@ -12,6 +12,7 @@ import type {
   ToolInfo,
 } from 'claude-code'
 
+import { toScriptIdentifier } from '../shared/identifier.ts'
 import { ANSWER_PATH, CODEMODE_TOOL_ID, isExposedTool, isTmpdir, parseChildMessage } from '../shared/protocol.ts'
 import type { CallAnswer, ChildMessage, McpTool, RunRequest } from '../shared/protocol.ts'
 import type { CodemodeCall, CodemodeCallState, CodemodeRun } from '../types/index.d.ts'
@@ -60,6 +61,11 @@ export type TmpdirState = { kind: 'unasked' } | TmpdirAnswer
  * and for nested calls still running once the child has ended; the ledger then lists those as unknown.
  */
 export const CLOSING_GRACE_MS = 2000
+
+/** How long a script's call to an MCP tool missing from the run's list waits for the tool to be listed, in milliseconds. */
+export const PENDING_TOOL_WAIT_MS = 15_000
+/** The pause between two reads of the session's tools while such a call waits, in milliseconds. */
+export const PENDING_TOOL_POLL_MS = 500
 
 /** Runs kept in `$.state`: the transcript rarely draws more than the latest few. */
 export const RUN_LIMIT = 20
@@ -330,6 +336,61 @@ const REFUSE_LABEL = 'Deny'
 
 type Permit = { ok: true; consent?: { consent: string } } | { ok: false; reason: string }
 
+/** The tool a call names under the session's own name for it, or the reason the call is refused. */
+type Resolution = { kind: 'found'; name: string } | { kind: 'refused'; reason: string }
+
+/** Whether a script may be waiting for this name: an `mcp__` name that is not the codemode tool, by name or script identifier. */
+function isMcpToolName(written: string): boolean {
+  return written.startsWith(MCP_TOOL_PREFIX) && toScriptIdentifier(written) !== toScriptIdentifier(CODEMODE_TOOL_ID)
+}
+
+/** The server of an MCP tool name: what lies between `mcp__` and the next `__`; a name of another shape has none. */
+function serverOf(toolName: string): string | undefined {
+  return /^mcp__(.+?)__/.exec(toolName)?.[1]
+}
+
+/**
+ * What the session's visible MCP tools say of a written tool name: the exact name first, else the one tool whose
+ * script identifier is the written name's. Several such tools, or a connected server that lists no such tool, refuse the
+ * call; no answer means the tool may still appear.
+ *
+ * @param {string} written - The name as the script wrote it, `mcp__` prefix included.
+ * @param {readonly McpTool[]} listed - The session's visible MCP tools now.
+ * @returns {Resolution | undefined} The found tool or the refusal, or `undefined` when neither its name nor its server is listed.
+ */
+function lookUp(written: string, listed: readonly McpTool[]): Resolution | undefined {
+  if (listed.some(tool => tool.name === written)) return { kind: 'found', name: written }
+  const identifier = toScriptIdentifier(written)
+  const same = listed.filter(tool => toScriptIdentifier(tool.name) === identifier)
+  const [only] = same
+  if (only !== undefined && same.length === 1) return { kind: 'found', name: only.name }
+  if (same.length > 1) {
+    const names = same.map(tool => tool.name).join(', ')
+    return { kind: 'refused', reason: `MCP tool ${written} matches more than one connected tool (${names}); call one by its full name` }
+  }
+  // A server's own name may hold `__`, so a written name with more than one after `mcp__` does not say which server it means.
+  const server = isUnambiguous(written) ? serverOf(written) : undefined
+  const serverIdentifier = server === undefined ? undefined : toScriptIdentifier(server)
+  const isServerListed = listed.some(tool => {
+    const other = serverOf(tool.name)
+    return other !== undefined && toScriptIdentifier(other) === serverIdentifier
+  })
+  if (!isServerListed) return undefined
+  const reason = `MCP server ${server} is connected and offers codemode no tool ${written}: the server has no such tool, or it is hidden from codemode`
+  return { kind: 'refused', reason }
+}
+
+/** The refusal of a call whose script ended before its tool was found. */
+function scriptEnded(written: string): Resolution {
+  return { kind: 'refused', reason: `MCP tool ${written}: the script ended before the tool appeared, so the call was not run` }
+}
+
+/** Whether an `mcp__` name holds no `__` after its server part, so its server is the text up to the first one. */
+function isUnambiguous(toolName: string): boolean {
+  const tool = /^mcp__.+?__(.+)$/.exec(toolName)?.[1]
+  return tool !== undefined && !tool.includes('__')
+}
+
 type CallMessage = Extract<ChildMessage, { type: 'call' }>
 type DoneMessage = Extract<ChildMessage, { type: 'done' }>
 
@@ -340,8 +401,8 @@ type RunState = {
   childEnded: boolean
   problem: string | undefined
   stderr: string
-  /** The MCP tool names this run's script may call, besides the built-ins. */
-  mcpNames: ReadonlySet<string>
+  /** The MCP tool names this run's script may call, besides the built-ins; a tool found while a call waited joins it. */
+  mcpNames: Set<string>
   answers: Promise<void>[]
   /** Settles when a problem is recorded, so a read blocked on the child can stop. */
   aborted: Promise<void>
@@ -353,7 +414,7 @@ type RunState = {
   ledger: CallLedger
 }
 
-function newRunState(tracker: RunTracker, mcpNames: ReadonlySet<string>): RunState {
+function newRunState(tracker: RunTracker, mcpNames: Set<string>): RunState {
   let abort = (): void => {}
   const aborted = new Promise<void>(resolve => {
     abort = resolve
@@ -566,7 +627,7 @@ export class CodemodeBridge {
   private async serve(call: CallMessage, socketPath: string, state: RunState): Promise<void> {
     state.ledger.begin(call)
     await state.tracker.startCall(call)
-    const settled = await this.execute(call, state.mcpNames, state)
+    const settled = await this.execute(call, state)
     state.ledger.settle(call.id, settled)
     await state.tracker.settleCall(call.id, settled)
     try {
@@ -709,23 +770,66 @@ export class CodemodeBridge {
     return { input: written, permit: await this.permit(tool, written, state) }
   }
 
-  private async execute(call: CallMessage, mcpNames: ReadonlySet<string>, state: RunState): Promise<Settled> {
+  /**
+   * The tool a call names, under the name the session knows it by. A built-in tool and an MCP tool of the run's list
+   * resolve at once. Any other `mcp__` name is looked up in the session's visible tools, which a server still connecting
+   * may join: the lookup repeats every {@link PENDING_TOOL_POLL_MS} until the tool is listed, its server is found to list
+   * other tools only (a name with a single `__` after its server part), {@link PENDING_TOOL_WAIT_MS} have passed, or the
+   * run has ended, which refuses the call even when the last read found the tool. A found tool joins the run's MCP names.
+   *
+   * @param {CallMessage} call - The call as the script wrote it.
+   * @param {RunState} state - The run the call belongs to.
+   * @returns {Promise<Resolution>} The name to check and call, or the reason the call is refused.
+   */
+  private async resolveTool(call: CallMessage, state: RunState): Promise<Resolution> {
+    const written = call.tool
+    if (isExposedTool(written) || state.mcpNames.has(written)) return { kind: 'found', name: written }
+    if (!isMcpToolName(written)) return { kind: 'refused', reason: `tool ${written} is not available to codemode scripts` }
+    const resolved = await this.awaitListed(written, state)
+    if (resolved.kind === 'found') state.mcpNames.add(resolved.name)
+    return resolved
+  }
+
+  /** The repeated lookup of `written` in the session's visible tools, for {@link resolveTool}. */
+  private async awaitListed(written: string, state: RunState): Promise<Resolution> {
+    for (let waited = 0; ; waited += PENDING_TOOL_POLL_MS) {
+      if (waited > 0 && runEnded(state)) return scriptEnded(written)
+      const looked = lookUp(written, await this.connectedMcpTools())
+      // The read may have been in flight when the script ended; a tool found after that must not run.
+      if (runEnded(state)) return scriptEnded(written)
+      if (looked !== undefined) return looked
+      if (waited >= PENDING_TOOL_WAIT_MS) {
+        const seconds = PENDING_TOOL_WAIT_MS / 1000
+        const reason = `MCP tool ${written} did not appear in the session's tool list within ${seconds} seconds: its server is not connected, it is hidden from codemode, or the list could not be read`
+        return { kind: 'refused', reason }
+      }
+      try {
+        await this.host.sleep(PENDING_TOOL_POLL_MS)
+      } catch (error) {
+        return { kind: 'refused', reason: `MCP tool ${written} is not listed and could not be waited for: ${errorMessage(error)}` }
+      }
+    }
+  }
+
+  private async execute(call: CallMessage, state: RunState): Promise<Settled> {
     const refused = (reason: string): Settled => ({
       answer: { id: call.id, ok: false, error: reason },
       state: 'denied',
       reason,
     })
-    if (!isExposedTool(call.tool) && !mcpNames.has(call.tool)) return refused(`tool ${call.tool} is not available to codemode scripts`)
+    const resolved = await this.resolveTool(call, state)
+    if (resolved.kind === 'refused') return refused(resolved.reason)
+    const tool = resolved.name
     const filtered = Object.fromEntries(
       Object.entries(call.input).filter(([key]) => !RESERVED_KEYS.includes(key)),
     )
-    const { input, permit } = await this.decide(call.tool, filtered, state)
+    const { input, permit } = await this.decide(tool, filtered, state)
     if (!permit.ok) return refused(permit.reason)
     try {
       // The tool's own schema validates the arguments; the script chose them.
-      return settledResult(call, await this.host.callTool({ ...input, ...permit.consent, tool: call.tool } as ToolCallArgs))
+      return settledResult({ id: call.id, tool }, await this.host.callTool({ ...input, ...permit.consent, tool } as ToolCallArgs))
     } catch (error) {
-      return thrownOutcome(call.id, call.tool, error)
+      return thrownOutcome(call.id, tool, error)
     }
   }
 

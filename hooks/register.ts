@@ -19,7 +19,7 @@ const SCRIPT_TIMEOUT_MS = 120_000
 
 const TOOL_ID = CODEMODE_TOOL_ID
 
-/** The `code` property's description carries the tool sections, which the engine sends whole. */
+/** The `code` property's description carries one section per built-in tool and one line per MCP server, which the engine sends whole. */
 const inputSchemaWith = (codeText: string) => ({
   type: 'object',
   properties: { code: { type: 'string', description: codeText } },

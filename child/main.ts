@@ -1,5 +1,7 @@
 import { CodemodeSandbox } from '@earendil-works/pi-codemode'
 import type { CodemodeResult, CodemodeTool } from '@earendil-works/pi-codemode'
+import { DISCOVERY_GLOBALS, discover } from '@earendil-works/pi-codemode/discovery'
+import type { DiscoveryCatalog, DiscoveryTool } from '@earendil-works/pi-codemode/discovery'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
@@ -97,6 +99,25 @@ function spillToFile(whole: string): string {
   return path
 }
 
+type DeclaredTool = DiscoveryTool & { name: string; description: string }
+
+/** The `mcp__<server>` namespace of a tool named `mcp__<server>__<tool>`; a name of another shape has none. */
+function namespaceOf(toolName: string): string | undefined {
+  const server = /^mcp__(.+?)__/.exec(toolName)?.[1]
+  return server === undefined ? undefined : `mcp__${server}`
+}
+
+function catalogOf(declared: readonly DeclaredTool[]): DiscoveryCatalog {
+  const names = new Set(declared.flatMap(tool => (tool.namespace === undefined ? [] : [tool.namespace])))
+  return { tools: declared, namespaces: [...names].map(name => ({ name })) }
+}
+
+/**
+ * The namespace of every MCP tool. A call to a name under it that the run request does not list, such as a tool of a
+ * server still connecting, goes to the mod as written instead of failing in the sandbox, and the mod decides it.
+ */
+const PENDING_NAMESPACE = 'mcp'
+
 class CodemodeChild {
   async run(): Promise<void> {
     const request = parseRunRequest(await readStdin())
@@ -106,11 +127,19 @@ class CodemodeChild {
     }
     const board = new AnswerBoard()
     const socket = new AnswerSocket(board)
-    const sandbox = new CodemodeSandbox({ tools: this.tools(board, request.mcpTools), timeoutMs: request.timeoutMs })
+    const declared = this.declaredTools(request.mcpTools)
+    const sandbox = new CodemodeSandbox({
+      tools: this.tools(board, declared),
+      globals: this.discoveryGlobals(declared),
+      timeoutMs: request.timeoutMs,
+    })
     try {
       await socket.listen()
       await send({ type: 'listening', socketPath: socket.path })
-      const result = await sandbox.execute(scriptWithTmpdir(request.code, request.tmpdir))
+      const result = await sandbox.execute(scriptWithTmpdir(request.code, request.tmpdir), {
+        pendingNamespaces: [PENDING_NAMESPACE],
+        executePending: (name, args, { signal }) => board.ask(name, this.asInput(args), signal),
+      })
       await socket.close()
       await send(this.closing(result))
     } catch (error) {
@@ -122,12 +151,27 @@ class CodemodeChild {
     }
   }
 
-  private tools(board: AnswerBoard, mcpTools: readonly McpTool[]): CodemodeTool[] {
+  /** The tools a script of this run can call, built-ins first: the one list the sandbox and discovery both read. */
+  private declaredTools(mcpTools: readonly McpTool[]): DeclaredTool[] {
     const builtIn = EXPOSED_TOOLS.map(name => ({ name, ...declarationOf(name) }))
-    const mcp = mcpTools.map(tool => ({ name: tool.name, ...mcpDeclarationOf(tool) }))
-    return [...builtIn, ...mcp].map(declared => ({
-      ...declared,
-      execute: (args, { signal }) => board.ask(declared.name, this.asInput(args), signal),
+    const mcp = mcpTools.map(tool => ({ name: tool.name, namespace: namespaceOf(tool.name), ...mcpDeclarationOf(tool) }))
+    return [...builtIn, ...mcp]
+  }
+
+  private tools(board: AnswerBoard, declared: readonly DeclaredTool[]): CodemodeTool[] {
+    return declared.map(({ namespace: _namespace, ...tool }) => ({
+      ...tool,
+      execute: (args, { signal }) => board.ask(tool.name, this.asInput(args), signal),
+    }))
+  }
+
+  /** `api()` and its siblings, answered here from the declared tools: a discovery call never reaches the mod. */
+  private discoveryGlobals(declared: readonly DeclaredTool[]): CodemodeTool[] {
+    const catalog = catalogOf(declared)
+    return DISCOVERY_GLOBALS.map(name => ({
+      name,
+      spread: true,
+      execute: (args: unknown) => discover(catalog, name, Array.isArray(args) ? args : []),
     }))
   }
 

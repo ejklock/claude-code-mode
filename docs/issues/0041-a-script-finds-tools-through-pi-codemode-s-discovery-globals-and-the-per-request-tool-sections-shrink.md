@@ -24,6 +24,7 @@ Out:
 ### Decision
 
 - Opened on the owner's request, 2026-12-13 ("both features"), after the reading of the 1.10.0 package.
+- **Verified on 2026-12-14, from the installed declarations (Claude Code 2.1.340)**: no mods API call gives a tool's input schema at run time. `ToolInfo` holds `name`, `description` and `mcp`; `inputSchema` appears only as what `$.tool.register` takes; `.claude-plugin/types/claude-code-mcp/index.d.ts` carries MCP tool inputs as static types written when the mod is saved, and is empty here. So `api()` can answer names and descriptions, not parameters, and the ToolSearch `select:<name>` step stays.
 - **Open, for the owner before any code**: whether `codemodeSection` and `CODEMODE_DESCRIPTION` replace the mod's own description and section selection (less custom code, Pi's wording, a description every session reads changes whole), or the mod keeps its texts and only adds the discovery globals and one line about `api()`.
 
 ### Acceptance

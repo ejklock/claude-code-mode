@@ -2,7 +2,7 @@
 type: Issue
 title: The bridge drops git -C to the session's directory, the Bash guidance names the real refusal reasons, and a script reads the Bash tool's TMPDIR
 description: The bridge rewrites a leading git -C to the session's directory before the verdict, the refusal hint and session fact name the real Bash refusal reasons with their rewrites, and scripts get the Bash tool's TMPDIR as a value, to cut the roughly 770 Bash refusals seen in 14 days.
-status: open
+status: closed
 timestamp: 2026-12-14T02:02:40Z
 ---
 
@@ -74,3 +74,15 @@ Approach: the bridge gains one pure function that rewrites a Bash command given 
   - S3.C1 (A3): a measurement in a headless sandboxed run compares what the mod can read without a nested call with the Bash tool's `printenv TMPDIR`; the result is recorded in this issue's Decision before the code.
   - S3.C2 (A3): the script's `TMPDIR` holds that value; when it cannot be learned the script still runs and the description does not promise a value it lacks.
   - S3.C3 (A3): the Bash section of the `code` description names the value; the tool's own description stays within `DESCRIPTION_CAP`.
+
+### Outcome
+
+Delivered on the branch `feat/ek-nested-bash-verdicts` on 2026-12-14, not merged or released.
+
+- S1 (`528e07f`): a nested Bash command that begins with `git -C <the session's current directory>` is checked and run without the `-C` pair; any other shape reaches the verdict as written; the directory is read again after the verdict and a moved directory sends the command as written back to the verdict. Review: changes requested, then approved on the second round.
+- S2 (`05b99ee`): the Bash refusal hint and the session fact name what is refused with the rewrite of each (a shell variable, loop or `$(…)`; a relative path after a `cd`; a redirection into a project file; git in another checkout; a command no allow rule covers) and say pipes, `&&` and redirections such as `2>&1` are fine. Review: approved; the wording was then narrowed after a second probe. The session fact reaches sessions with the next release of the nudge binary.
+- S3 (`c3c4e78`): the mod runs `printenv TMPDIR` through the Bash tool on the engine's `allow` only, keeps the answer for the session, and the script reads the global `TMPDIR` (`undefined` when it could not be read). Review: approved, and its three normal findings fixed.
+
+Proof on the integrated branch at `d003067` (which also holds the runtime pin of issue 0040): `npm run typecheck` exit 0; `npm test` 464 pass, 0 fail; `claude plugin test .` 412 pass, 0 fail; `CARGO_TARGET_DIR=<scratch> cargo test --manifest-path shim/Cargo.toml` 15 pass at `05b99ee`; `se-gates check` exit 0; `living-docs check docs` ok. `node scripts/e2e.ts`: the two new scenarios pass through the real caller (`git -C the session directory`: the nested call ran, `git status` ran in the scenario folder, and `git -C` to another repository was refused; `TMPDIR the Bash tool`: the global equals what `printenv TMPDIR` prints); the run ended with 61 checks passed and 2 failed, both in the scenario `mcp arguments loaded`, recorded in issue 0040.
+
+Left open: with the `askDialog` option on and a directory that moved, the user is asked twice (once for the shorter command, once for the command as written), and no test pins it; the transcript summary counts the mod's own `printenv TMPDIR` read as a call; `shim/tests/hook.rs` pins the PostToolBatch run fact only by a phrase the session fact also holds (older than this issue); the refusals per 100 codemode calls after the change are not measured yet.

@@ -38,3 +38,9 @@ Out:
 - A2 — `npm run typecheck`, `npm test` (the exact-pin check and the identifier oracle included) and `claude plugin test .` pass on 1.10.0.
 - A3 — `node scripts/e2e.ts` on 1.10.0 fails no check that passes on 1.7.0.
 - A4 — `se-gates check` and `living-docs check docs` pass.
+
+### Outcome
+
+The pin moved in `d003067` on the branch `feat/ek-nested-bash-verdicts`, with no source change. On 1.10.0: `npm run typecheck` exit 0; `npm test` 464 pass, 0 fail (the exact-pin check and the identifier oracle included); `claude plugin test .` 412 pass, 0 fail; `se-gates check` exit 0.
+
+A3 is not settled. One run of `node scripts/e2e.ts` on 1.10.0 (2026-12-14) passed 61 checks and failed 2, both in the scenario `mcp arguments loaded`: "ToolSearch with the full name came before the first codemode call of the tool" and "the script called the tool by its identifier". In that run the model called `tools["mcp__fake-store__seal_record"]` without a ToolSearch first, and the call answered `sealed with sealed`; the scenario's third check, that the first call carried its argument, passed. Both failed checks judge what the model chose to write. Whether they pass on 1.7.0 was not run: a second full headless run was not spent while the account's usage window was at 82%. Whether 1.10.0 now accepts the tool's original name where 1.7.0 required the identifier is an inference from the new name comparison in its declarations, not measured.

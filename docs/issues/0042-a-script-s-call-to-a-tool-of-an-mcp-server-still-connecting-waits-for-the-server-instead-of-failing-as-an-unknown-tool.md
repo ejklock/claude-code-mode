@@ -23,7 +23,9 @@ Out:
 ### Decision
 
 - Opened on the owner's request, 2026-12-13 ("both features"), after the reading of the 1.10.0 package.
-- **Unverified, to settle before any code**: how the mod learns which servers are still connecting. `$.tool.list` names connected tools only; whether the mods API reports pending servers must be read from the installed declarations, and if it does not, the fallback is to treat every `mcp__<server>__` name the script calls as pending and poll `$.tool.list` until the deadline.
+- **Verified on 2026-12-14, from the installed declarations (Claude Code 2.1.340)**: the mods API does not report MCP servers that are still connecting. `$.tool.list` names connected tools; `$.mcp` has only `call` (which hard rule 1 forbids) and `connect` (for servers of the plugin's own manifest). So the mod cannot name the pending servers up front.
+- **The route left, to prove before the slices are written**: declare one pending namespace that covers every MCP tool name (`pendingNamespaceOf` matches a namespace followed by `__`, so `mcp` would cover `mcp__<server>__<tool>`; an inference from the 1.10.0 declarations until a script proves it), and have the mod poll `$.tool.list` for the called tool.
+- **Open, for the owner with the proof in hand**: how long a call to a tool that is not listed waits. Today a misspelt MCP tool name fails at once; with a wait as long as the script's deadline (120 seconds) it would hang the script instead, so the wait needs a bound of its own.
 
 ### Acceptance
 

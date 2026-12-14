@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use run::Run;
 
-const SESSION_FACT: &str = "Reading or editing several files, or chaining independent tool calls, is one codemode script, not one shell or Read call per file: each call costs a round trip, a script costs one. A single lookup stays a direct call. A Bash call inside a script is one command with absolute paths, without `cd <dir> &&`, pipes or redirections; a compound one is refused there.";
+const SESSION_FACT: &str = "Reading or editing several files, or chaining independent tool calls, is one codemode script, not one shell or Read call per file: each call costs a round trip, a script costs one. A single lookup stays a direct call. A Bash call inside a script may use pipes, `&&` and redirections such as `2>&1`. Refused there, each with its rewrite: a shell variable, loop or `$(…)` (keep it in JavaScript), a relative path after a `cd` (use an absolute path), a redirection into a project file (use `tools.Write`), and git in another checkout or a command no allow rule covers (make the call directly).";
 
 const RUN_FACT: &str = "These were separate read-only calls. The next batch of reads, searches or edits is one codemode script (`tools.Read`, `tools.Grep`, `tools.Bash`), whose output alone comes back.";
 

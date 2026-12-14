@@ -83,12 +83,15 @@ const LINE_BREAKS = new RegExp('[\\r\\n\\u0085\\u2028\\u2029]')
 const MCP_TOOL_PREFIX = 'mcp__'
 
 /**
- * A Bash command the permission rules would ask about often passes once written without `cd`, pipes or redirections.
- * Git stays in the session's directory: no allow rule covers `git -C`, as a wildcard there would also match
- * `git -C x -c core.fsmonitor=<program> status`, which runs a program.
+ * What a refused Bash call is told it may do instead. The refusal's cause is the engine's, and its wording changes
+ * between builds, so one fixed sentence names what is refused there and the rewrite of each: a shell variable, a loop
+ * or `$(…)` (moved to JavaScript), a relative path after a `cd` (an absolute path), a redirection into a project file
+ * (`tools.Write`), git in another checkout and a command no allow rule covers (the direct call). Pipes, `&&` and
+ * redirections such as `2>&1` are not refused, so the sentence says they are fine. A `cd` into the session's own
+ * directory also runs, but it moves the session's directory, so the sentence does not recommend it.
  */
 const BASH_REWRITE_HINT =
-  "It may also run inside codemode if rewritten as one command without `cd <dir> &&`, pipes or redirections such as `2>&1`, with absolute paths, and with git run in the session's directory without `-C`."
+  "Inside codemode a Bash command runs when an allow rule covers it; pipes, `&&` and redirections such as `2>&1` are fine. To run it there, move a shell variable, a loop or `$(…)` to JavaScript and interpolate the value into the command, name files by absolute path instead of `cd`, and write a project file with `tools.Write` instead of a redirection. Git in another checkout, or a command no allow rule covers, is the direct call."
 
 /**
  * What the model is told after a refused `ask`: the call did not run, and the same call made directly goes to the

@@ -2050,7 +2050,7 @@ describe('the question a nested call with an ask verdict raises', () => {
   const REASON = "Claude requested permissions to write to /work/a.txt, but you haven't granted it yet."
   const DIRECT = " It did not run. You may make the same call directly, outside codemode, where the session's permission mode decides it."
   const REWRITE =
-    " It may also run inside codemode if rewritten as one command without `cd <dir> &&`, pipes or redirections such as `2>&1`, with absolute paths, and with git run in the session's directory without `-C`."
+    " Inside codemode a Bash command runs when an allow rule covers it; pipes, `&&` and redirections such as `2>&1` are fine. To run it there, move a shell variable, a loop or `$(…)` to JavaScript and interpolate the value into the command, name files by absolute path instead of `cd`, and write a project file with `tools.Write` instead of a redirection. Git in another checkout, or a command no allow rule covers, is the direct call."
   const writeInput = { file_path: '/work/a.txt', content: 'one' }
 
   type Step = string | { until: () => boolean } | { posts: number } | { asked: number }
@@ -2399,6 +2399,19 @@ describe('the question a nested call with an ask verdict raises', () => {
     expect(stand.ran).toEqual([])
     expect(stand.posts[0]).toEqual({ id: 1, ok: false, error: `Bash: ${REASON}${DIRECT}${REWRITE}` })
     expect(String(stand.posts[0]?.error)).not.toContain('ToolSearch')
+    expect(String(stand.posts[0]?.error)).not.toContain('without `cd')
+    expect(String(stand.posts[0]?.error)).not.toMatch(/pipes or\sredirections such as/)
+  })
+
+  test('a deny verdict on Bash carries no direct-call or rewrite hint', async () => {
+    const stand = askHost(
+      [listening, call(1, 'Bash', { command: 'rm -rf /x' }), { posts: 1 }, done('caught')],
+      async () => ({ decision: 'deny', reason: 'denied by a rule' }),
+      undefined,
+    )
+    await new CodemodeBridge(stand.host, 1_000).run('the script', 'run-1')
+    expect(stand.ran).toEqual([])
+    expect(stand.posts[0]).toEqual({ id: 1, ok: false, error: 'Bash: denied by a rule' })
   })
 
   test('an ask verdict on Read with no dialog gets the direct-call hint and no Bash rewrite sentence', async () => {
@@ -2758,7 +2771,7 @@ describe('a nested git -C to the directory the session runs in', () => {
     ['a backslash inside double quotes', '/work/a\\b', 'git -C "/work/a\\b" status'],
     ['a newline inside double quotes', '/work/a\nb', 'git -C "/work/a\nb" status'],
     ['a newline inside single quotes', '/work/a\nb', "git -C '/work/a\nb' status"],
-    ...[...'^*?[]{}~!#$`'].map((char): [string, string, string] => [
+    ...[...'^*?[]{}~!#$`;&|<>()\'"\\'].map((char): [string, string, string] => [
       `the bare character ${char}`,
       `/work/a${char}b`,
       `git -C /work/a${char}b status`,

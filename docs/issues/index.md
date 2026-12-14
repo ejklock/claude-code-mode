@@ -12,6 +12,8 @@
 * [0038 — The codemode child refuses a node older than 22.19 with a clear line and a nodePath option picks the node](0038-the-codemode-child-refuses-a-node-older-than-22-19-with-a-clear-line-and-a-nodepath-option-picks-the-node.md) - open
 * [0039 — The bridge drops git -C to the session's directory, the Bash guidance names the real refusal reasons, and a script reads the Bash tool's TMPDIR](0039-the-bridge-drops-git-c-to-the-session-s-directory-the-bash-guidance-names-the-real-refusal-reasons-and-a-script-reads-the-bash-tool-s-tmpdir.md) - open
 * [0040 — pi-codemode moves from 1.7.0 to 1.10.0, whose only declared change is support for namespaces whose tools arrive while a script runs](0040-pi-codemode-moves-from-1-7-0-to-1-10-0-whose-only-declared-change-is-support-for-namespaces-whose-tools-arrive-while-a-script-runs.md) - open
+* [0041 — A script finds tools through pi-codemode's discovery globals and the per-request tool sections shrink](0041-a-script-finds-tools-through-pi-codemode-s-discovery-globals-and-the-per-request-tool-sections-shrink.md) - open
+* [0042 — A script's call to a tool of an MCP server still connecting waits for the server instead of failing as an unknown tool](0042-a-script-s-call-to-a-tool-of-an-mcp-server-still-connecting-waits-for-the-server-instead-of-failing-as-an-unknown-tool.md) - open
 
 ## Closed
 

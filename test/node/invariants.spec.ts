@@ -2,22 +2,17 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { toCodemodeIdentifier } from '@earendil-works/pi-codemode'
 import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
   DESCRIPTION_CAP,
+  EXPOSED_DOCS,
   SECTIONS_BUDGET,
   codeDescription,
   describeCodemode,
-  mcpSection,
-  renderSections,
-  selectSections,
-  toIdentifier,
   toolDocs,
 } from '../../hooks/describe.ts'
-import type { Section } from '../../hooks/describe.ts'
 import { EDIT_SOURCES, classifyDataRun, classifyEditRun, classifyMcpRun, classifyRun, flagError } from '../../scripts/adoption.ts'
 import { EXPOSED_TOOLS, TOOL_SPECS, declarationOf, inputSchemaOf } from '../../shared/protocol.ts'
 import type { ToolSpec } from '../../shared/protocol.ts'
@@ -37,10 +32,10 @@ const DESCRIPTION_SNAPSHOT = [
   'Globals:',
   '- `text(value)` and `console.log(...)` add output; non-strings are JSON-stringified. A top-level `return` ends the script, and its value is not sent back.',
   '- `exit()` ends the script successfully, keeping its output.',
-  '- `ALL_TOOLS` lists `{ name, description }` for each tool a script can call.',
-  '- Connected MCP tools are callable too, as `tools.<name>(args)` by their full `mcp__server__tool` name, and listed in `ALL_TOOLS`.',
+  "- `await api('<server or tool name>')` or `await api({ query: 'what you want to do' })` answers the tools that match, with their descriptions; `ALL_TOOLS` lists them all.",
+  '- Connected MCP tools are callable too, as `tools.<name>(args)` by their full `mcp__server__tool` name.',
   '- Before a first call to an MCP tool whose parameters are not already in your context, load them with ToolSearch `select:<full name>`, the original name and not the script identifier; when they are already in your context, call the tool without a ToolSearch.',
-  '- Each nested tool has a section in the description of the `code` parameter; one with no section there is still callable, and `ALL_TOOLS` is how to find it.',
+  "- The `code` parameter's description has one section per built-in tool and one line per MCP server.",
 ].join('\n')
 
 const CODE_SNAPSHOT = [
@@ -486,15 +481,19 @@ describe('the description holds to the cap', () => {
   })
 
   const sectionNames = (text: string): string[] => [...text.matchAll(/^### `(\w+)`$/gm)].map(match => match[1] ?? '')
-  const manyTools = Array.from({ length: 200 }, (_, index) => ({ name: `mcp__s__t${index}`, description: 'd'.repeat(400) }))
+  const manyTools = Array.from({ length: 200 }, (_, index) => ({ name: `mcp__s__${'n'.repeat(60)}${index}`, description: 'd'.repeat(400) }))
 
   it('Proves C2: the description holds the intro and the globals, under the cap, with no tool section', () => {
     const text = describeCodemode()
     assert.ok(text.length <= DESCRIPTION_CAP, `description is ${text.length} characters`)
     assert.deepEqual(sectionNames(text), [])
     assert.doesNotMatch(text, /Nested tools:/)
-    assert.match(text, /no section there is still callable, and `ALL_TOOLS` is how to find it/)
-    assert.match(text, /Connected MCP tools are callable too, as `tools\.<name>\(args\)`.*listed in `ALL_TOOLS`/)
+    assert.doesNotMatch(text, /Each nested tool has a section/)
+    assert.ok(
+      text.includes("- `await api('<server or tool name>')` or `await api({ query: 'what you want to do' })` answers the tools that match, with their descriptions; `ALL_TOOLS` lists them all."),
+    )
+    assert.ok(text.includes('- Connected MCP tools are callable too, as `tools.<name>(args)` by their full `mcp__server__tool` name.\n'))
+    assert.ok(text.includes("- The `code` parameter's description has one section per built-in tool and one line per MCP server."))
   })
 
   it('Proves C2: the intro teaches repeatable writes, data-derived keys, targeted search, kept handles and the read-only mark', () => {
@@ -513,111 +512,121 @@ describe('the description holds to the cap', () => {
     assert.equal(describeCodemode().length <= DESCRIPTION_CAP, true)
   })
 
-  it('Proves C1: the sections of 200 large tools stay within the budget', () => {
+  it('200 large tools add one server line and stay within the budget', () => {
     const text = codeDescription(manyTools)
     assert.ok(text.length <= 3000 * 4 + 200, `sections are ${text.length} characters`)
-    assert.match(text, /## s \(some tools not listed\)/)
+    assert.match(text, /^- `mcp__s` \(200 tools\)$/m)
   })
 })
 
-describe('the sections fit a budget in estimated tokens', () => {
-  const sec = (name: string, server: string | undefined, tokens: number): Section => ({
-    name,
-    server,
-    text: 'x'.repeat(tokens * 4 - 3),
-  })
-  const shownNames = (sections: Section[], budget: number): string[] =>
-    selectSections(sections, budget).flatMap(group => group.shown.map(section => section.name))
+describe('the code description lists each MCP server on one line', () => {
+  const tool = (name: string) => ({ name, description: `DESCRIPTION-OF-${name}` })
+  const jira = [tool('mcp__jira__jira_write'), tool('mcp__jira__jira_read'), tool('mcp__memory__memory_read')]
+  const LEAD =
+    "MCP servers, one line each; a tool's full name is `<server>__<tool>`, and `await api('<server>')` describes a server's tools:"
+  const afterBuiltins = (text: string): string[] => text.slice(CODE_SNAPSHOT.length).split('\n').filter(line => line !== '')
 
-  const tight = [sec('B1', undefined, 2), sec('B2', undefined, 6), sec('S1', 's', 2), sec('S2', 's', 4)]
-
-  it('Proves C1: everything fits, so all are shown in group order, built-ins first and servers by name', () => {
-    const sections = [sec('z1', 'zeta', 1), sec('b1', undefined, 1), sec('a1', 'alpha', 1)]
-    assert.deepEqual(shownNames(sections, 100), ['b1', 'a1', 'z1'])
+  it('with no MCP tool the text is the built-in sections alone, with no server lead', () => {
+    assert.equal(codeDescription(), CODE_SNAPSHOT)
+    assert.doesNotMatch(codeDescription(), /^MCP servers, one line each/m)
   })
 
-  it('Proves C1: a budget exactly equal to the total cost shows all', () => {
-    assert.deepEqual(shownNames(tight, 14).sort(), ['B1', 'B2', 'S1', 'S2'])
+  it('the lead, then one line per server sorted by name with its tools sorted by name', () => {
+    const text = codeDescription(jira)
+    assert.equal(
+      text,
+      `${CODE_SNAPSHOT}\n\n${LEAD}\n- \`mcp__jira\` (2 tools): \`jira_read\`, \`jira_write\`\n- \`mcp__memory\` (1 tool): \`memory_read\``,
+    )
   })
 
-  it('Proves C1: a budget one token short drops the most expensive tool of the group that placed last', () => {
-    assert.deepEqual(shownNames(tight, 13), ['B1', 'B2', 'S1'])
+  it('the same set in any input order gives the same text', () => {
+    const text = codeDescription(jira)
+    assert.equal(codeDescription([...jira].reverse()), text)
+    assert.equal(codeDescription([...jira.slice(1), ...jira.slice(0, 1)]), text)
   })
 
-  it('Proves C1: a tight budget represents every server before any is complete', () => {
-    const sections = [
-      sec('b1', undefined, 1), sec('b2', undefined, 10),
-      sec('a1', 'a', 1), sec('a2', 'a', 10),
-      sec('c1', 'c', 1), sec('c2', 'c', 10),
-    ]
-    assert.deepEqual(shownNames(sections, 3), ['b1', 'a1', 'c1'])
+  it('no tool description reaches the code description', () => {
+    assert.doesNotMatch(codeDescription(jira), /DESCRIPTION-OF/)
   })
 
-  it('Proves C1: a group whose next tool does not fit drops out while the others go on', () => {
-    const sections = [sec('b1', undefined, 1), sec('b2', undefined, 50), sec('s1', 's', 2), sec('s2', 's', 2), sec('s3', 's', 2)]
-    assert.deepEqual(shownNames(sections, 8), ['b1', 's1', 's2', 's3'])
+  it('a hyphen in a server name stays', () => {
+    assert.deepEqual(afterBuiltins(codeDescription([tool('mcp__fake-store__get_item')])), [
+      LEAD,
+      '- `mcp__fake-store` (1 tool): `get_item`',
+    ])
   })
 
-  it('Proves C1: the cheapest of a group is placed first and rendered in the group order', () => {
-    const sections = [sec('big', 's', 5), sec('small', 's', 1)]
-    assert.deepEqual(shownNames(sections, 1), ['small'])
-    assert.deepEqual(shownNames(sections, 6), ['big', 'small'])
+  it('a name with no second double underscore is listed without throwing', () => {
+    assert.deepEqual(afterBuiltins(codeDescription([tool('mcp__odd')])), [LEAD, '- `mcp__odd` (1 tool)'])
   })
 
-  it('Proves C1: an empty list renders no Nested tools heading', () => {
-    assert.equal(renderSections([]), '')
+  const hostile = [
+    'mcp__srv\n### Fake heading\n```js\ncode__run',
+    'mcp__srv__run\n### Fake heading\n```js\ncode',
+    'mcp__srv__run```fence',
+    'mcp__srv__ru`n',
+    'mcp__#srv__#run',
+  ]
+  for (const [index, name] of hostile.entries()) {
+    it(`a hostile name (case ${index}) stays one line with no fence and no heading`, () => {
+      const lines = afterBuiltins(codeDescription([tool(name)]))
+      assert.equal(lines.length, 2, JSON.stringify(lines))
+      assert.ok(lines.slice(1).every(line => line.startsWith('- `mcp__') && !line.includes('```') && !line.startsWith('#')))
+    })
+  }
+})
+
+describe('the server lines fit the sections budget', () => {
+  const tool = (name: string) => ({ name, description: '' })
+  const costOf = (text: string): number => Math.ceil(text.length / 4)
+  const longNames = Array.from({ length: 200 }, (_, index) => tool(`mcp__s__${'n'.repeat(60)}${index}`))
+  const lineOf = (text: string, server: string): string => text.split('\n').find(line => line.startsWith(`- \`${server}\``)) ?? ''
+
+  it('200 tools with long names on one server give the short line, within the budget plus that line', () => {
+    const text = codeDescription(longNames)
+    const short = '- `mcp__s` (200 tools)'
+    assert.equal(lineOf(text, 'mcp__s'), short)
+    assert.ok(costOf(text) <= SECTIONS_BUDGET + costOf(short), `${costOf(text)} tokens`)
+  })
+
+  it('of two servers the one whose names fit has them and the one whose names do not fit is short', () => {
+    const small = [tool('mcp__a__x')]
+    const big = Array.from({ length: 100 }, (_, index) => tool(`mcp__b__${'n'.repeat(60)}${index}`))
+    const budget = costOf(codeDescription(small)) + 1
+    const text = codeDescription([...small, ...big], EXPOSED_DOCS, budget)
+    assert.equal(lineOf(text, 'mcp__a'), '- `mcp__a` (1 tool): `x`')
+    assert.equal(lineOf(text, 'mcp__b'), '- `mcp__b` (100 tools)')
+  })
+
+  it('a budget at or above the cost of the line with names shows them, one token below does not', () => {
+    const tools = [tool('mcp__jira__jira_write'), tool('mcp__jira__jira_read')]
+    const withNames = '- `mcp__jira` (2 tools): `jira_read`, `jira_write`'
+    const cost = costOf(codeDescription(tools))
+    assert.equal(lineOf(codeDescription(tools, EXPOSED_DOCS, cost), 'mcp__jira'), withNames)
+    assert.equal(lineOf(codeDescription(tools, EXPOSED_DOCS, cost + 1), 'mcp__jira'), withNames)
+    assert.equal(lineOf(codeDescription(tools, EXPOSED_DOCS, cost - 1), 'mcp__jira'), '- `mcp__jira` (2 tools)')
+  })
+
+  it('300 servers give 300 lines, none dropped, at the default budget and at none', () => {
+    const tools = Array.from({ length: 300 }, (_, index) => tool(`mcp__s${String(index).padStart(3, '0')}__t`))
+    for (const text of [codeDescription(tools), codeDescription(tools, EXPOSED_DOCS, 0)]) {
+      const lines = text.split('\n').filter(line => line.startsWith('- `mcp__s'))
+      assert.equal(lines.length, 300)
+      assert.ok(lines.every(line => /^- `mcp__s\d{3}` \(1 tool\)(: `t`)?$/.test(line)), 'a line is malformed')
+    }
+    assert.ok(codeDescription(tools, EXPOSED_DOCS, 0).split('\n').every(line => !line.endsWith('`t`')))
+  })
+
+  it('an empty built-in list renders no Nested tools heading', () => {
     assert.doesNotMatch(codeDescription([], []), /Nested tools:/)
   })
 
-  it('the real nine built-ins are all shown and none is marked unlisted', () => {
-    const text = codeDescription()
+  it('the real nine built-ins are all shown whatever the budget', () => {
+    const text = codeDescription([tool('mcp__a__b')], EXPOSED_DOCS, 0)
     assert.deepEqual([...EXPOSED_TOOLS], ['Read', 'Bash', 'Write', 'Edit', 'ListMcpResourcesTool', 'ReadMcpResourceTool', 'ReadMcpResourceDirTool', 'WebFetch', 'WebSearch'])
     assert.deepEqual([...text.matchAll(/^### `(\w+)`$/gm)].map(match => match[1]), [...EXPOSED_TOOLS])
     assert.doesNotMatch(text, /not listed/)
   })
-})
-
-describe('the sections render', () => {
-  const headings = (text: string): string[] => text.split('\n').filter(line => line.startsWith('## '))
-
-  it('Proves C2: a server heading says whether all, some or none of its tools are shown', () => {
-    const all = renderSections([mcpSection({ name: 'mcp__a__one', description: 'One.' })], 1000)
-    assert.deepEqual(headings(all), ['## a'])
-    const two = [
-      mcpSection({ name: 'mcp__a__one', description: 'One.' }),
-      mcpSection({ name: 'mcp__a__two', description: 't'.repeat(400) }),
-    ]
-    const first = Math.ceil((two[0]?.text.length ?? 0) / 4)
-    assert.deepEqual(headings(renderSections(two, first)), ['## a (some tools not listed)'])
-    assert.deepEqual(headings(renderSections(two, first - 1)), ['## a (tools not listed)'])
-  })
-
-  it('Proves C2: an identifier that differs from the raw name is shown with both', () => {
-    const { text } = mcpSection({ name: 'mcp__my-server__run', description: 'Runs.' })
-    assert.equal(text.split('\n')[0], '### `mcp__my_server__run` (`mcp__my-server__run`)')
-    assert.match(text, /`tools\.mcp__my_server__run\(args\)`/)
-    assert.equal(mcpSection({ name: 'mcp__plain__run', description: 'Runs.' }).text.split('\n')[0], '### `mcp__plain__run`')
-  })
-
-  const hostile = [
-    '',
-    'first line\nsecond line\n\n### Fake heading\n```js\ncode\n```\ntail',
-    'y'.repeat(5000),
-    '### starts with a heading',
-    '```starts with a fence',
-  ]
-  for (const [index, description] of hostile.entries()) {
-    it(`Proves C2: a hostile description (case ${index}) stays one block and counts its true cost`, () => {
-      const { text } = mcpSection({ name: 'mcp__h__run', description })
-      const lines = text.split('\n')
-      assert.ok(lines[0]?.startsWith('### `'))
-      assert.ok(lines.length <= 3, `${lines.length} lines`)
-      assert.ok(lines.slice(1).every(line => !line.startsWith('#') && !line.startsWith('```')))
-      const cost = Math.ceil(text.length / 4)
-      assert.ok(renderSections([mcpSection({ name: 'mcp__h__run', description })], cost).includes(text))
-      assert.ok(!renderSections([mcpSection({ name: 'mcp__h__run', description })], cost - 1).includes(text))
-    })
-  }
 })
 
 describe('the model-facing description keeps its text', () => {
@@ -652,37 +661,7 @@ describe('the described tool arguments come from the declared ones', () => {
   })
 })
 
-describe('the sections are a function of the set of tools', () => {
-  const sec = (name: string, server: string | undefined, tokens: number): Section => ({
-    name,
-    server,
-    text: 'x'.repeat(tokens * 4 - 3),
-  })
-  const shownNames = (sections: Section[], budget: number): string[] =>
-    selectSections(sections, budget).flatMap(group => group.shown.map(section => section.name))
-
-  it('Proves C1: toIdentifier equals the identifier function of pi-codemode', () => {
-    const names = ['', '1abc', 'my-tool', 'a.b', 'a b', 'café', '$_x$', 'mcp__fake-srv__ping']
-    for (const name of names) assert.equal(toIdentifier(name), toCodemodeIdentifier(name), JSON.stringify(name))
-  })
-
-  it('Proves C2: two groups compete for a budget, one section each before a second of either', () => {
-    const sections = [sec('b1', undefined, 2), sec('b2', undefined, 2), sec('s1', 's', 2)]
-    assert.deepEqual(shownNames(sections, 4), ['b1', 's1'])
-  })
-
-  it('Proves C3: equal costs in two input orders show the same section, the name deciding', () => {
-    const one = [sec('b', 's', 2), sec('a', 's', 2)]
-    assert.deepEqual(shownNames(one, 2), ['a'])
-    assert.deepEqual(shownNames([...one].reverse(), 2), ['a'])
-  })
-
-  it('Proves C3: different costs in two input orders, the cost still decides what is shown', () => {
-    const one = [sec('a', 's', 3), sec('b', 's', 1), sec('c', 's', 2)]
-    assert.deepEqual(shownNames(one, 3), ['b', 'c'])
-    assert.deepEqual(shownNames([...one].reverse(), 3), ['b', 'c'])
-  })
-
+describe('the server lines are a function of the set of tools', () => {
   it('Proves C3: two servers in swapped input order render the same code text', () => {
     const tools = [
       { name: 'mcp__b__two', description: 'Two.' },
@@ -804,62 +783,23 @@ describe('the data task flag is checked with a message', () => {
   })
 })
 
-describe('an MCP tool section tells the model to load the arguments first', () => {
-  const callLine = (name: string): string => mcpSection({ name, description: 'Runs.' }).text.split('\n').at(-1) ?? ''
+describe('the globals tell the model to load an MCP tool\'s arguments first', () => {
+  const rule = (): string[] => describeCodemode().split('\n').filter(line => line.includes('ToolSearch'))
 
-  it('Proves C1: a name equal to its identifier is selected by that name', () => {
-    const line = callLine('mcp__plain__run')
-    assert.match(line, /ToolSearch `select:mcp__plain__run`/)
-    assert.match(line, /`tools\.mcp__plain__run\(args\)`/)
-    assert.match(line, /resolves to the tool's text\.$/)
+  it('the rule is conditional on the parameters not being in context', () => {
+    assert.match(rule()[0] ?? '', /whose parameters are not already in your context/)
+    assert.match(rule()[0] ?? '', /already in your context, call the tool without a ToolSearch\.$/)
   })
 
-  it('Proves C1: a name that differs from its identifier is selected by the name, called by the identifier', () => {
-    const line = callLine('mcp__agent-memory__memory_write')
-    assert.match(line, /ToolSearch `select:mcp__agent-memory__memory_write`/)
-    assert.match(line, /`tools\.mcp__agent_memory__memory_write\(args\)`/)
-    assert.doesNotMatch(line, /select:mcp__agent_memory/)
+  it('the rule is stated once, with the original name', () => {
+    assert.equal(rule().length, 1)
+    assert.match(rule()[0] ?? '', /^- Before a first call to an MCP tool whose parameters are not already in your context, load them with ToolSearch `select:<full name>`/)
   })
 
-  it('Proves C1: the section and the globals state the rule as conditional on the parameters not being in context', () => {
-    assert.match(callLine('mcp__plain__run'), /^When the tool's parameters are not already in your context, load them with ToolSearch/)
-    const rule = describeCodemode().split('\n').filter(line => line.includes('ToolSearch'))
-    assert.match(rule[0] ?? '', /whose parameters are not already in your context/)
-    assert.match(rule[0] ?? '', /already in your context, call the tool without a ToolSearch\.$/)
-  })
-
-  it('Proves C1: no section keeps the open-object wording', () => {
-    for (const name of ['mcp__plain__run', 'mcp__a-b__c']) {
-      assert.doesNotMatch(mcpSection({ name, description: 'Runs.' }).text, /an open object of arguments/)
-    }
-  })
-
-  it('Proves C1: a name holding a backtick or a fence stays one section with no heading line and no fence', () => {
-    for (const name of ['mcp__s__a`b', 'mcp__s__a```b', 'mcp__s__a\n### x\n```js']) {
-      const lines = mcpSection({ name, description: 'Runs.' }).text.split('\n')
-      assert.ok(lines.length <= 3, `${lines.length} lines`)
-      assert.ok(lines[0]?.startsWith('### `'))
-      assert.ok(lines.slice(1).every(line => !line.startsWith('#') && !line.includes('```')))
-    }
-  })
-
-  it('Proves C2: the globals state the load rule once, with the original name', () => {
-    const rule = describeCodemode().split('\n').filter(line => line.includes('ToolSearch'))
-    assert.equal(rule.length, 1)
-    assert.match(rule[0] ?? '', /^- Before a first call to an MCP tool whose parameters are not already in your context, load them with ToolSearch `select:<full name>`/)
-  })
-
-  it('Proves C3: the longer call line still sits on the budget boundary and keeps the unlisted heading', () => {
-    const sections = [
-      mcpSection({ name: 'mcp__a__one', description: 'One.' }),
-      mcpSection({ name: 'mcp__a__two', description: 't'.repeat(400) }),
-    ]
-    const first = sections[0]
-    assert.ok(first !== undefined)
-    const cost = Math.ceil(first.text.length / 4)
-    assert.ok(renderSections(sections, cost).includes(first.text))
-    assert.ok(!renderSections(sections, cost - 1).includes(first.text))
-    assert.match(renderSections(sections, cost), /## a \(some tools not listed\)/)
+  it('the code description of a connected tool carries no per-tool call line', () => {
+    const text = codeDescription([{ name: 'mcp__plain__run', description: 'Runs.' }])
+    assert.doesNotMatch(text, /ToolSearch/)
+    assert.doesNotMatch(text, /tools\.mcp__plain__run\(args\)/)
   })
 })
 

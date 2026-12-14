@@ -2,6 +2,7 @@
  * Runs the whole path headless: a real `claude -p` session loads this plugin,
  * the model calls the codemode tool, and the script's nested calls meet real
  * permission rules and modes. It spends model tokens; run it once per change to prove.
+ * `node scripts/e2e.ts '<scenario name>'` runs that one scenario alone; a name that matches none exits 1 and lists them.
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -114,8 +115,8 @@ type Scenario = {
   name: string
   rules: { permissions: { allow: string[]; deny?: string[] } }
   mode?: string
-  /** `fake` connects the stand-in MCP server; `none` runs strict with no server at all. */
-  mcp?: 'fake' | 'none' | 'sealed'
+  /** `fake` connects the stand-in MCP server; `none` runs strict with no server at all; `late` connects it with its tool listed only once the script writes a marker file. */
+  mcp?: McpKind
   /** Environment variables for this run only. */
   env?: Record<string, string>
   /** The script, given the throwaway file it may touch. */
@@ -153,6 +154,22 @@ const MCP_CONFIGS = {
   fake: { mcpServers: { fake: { command: 'node', args: [MCP_SERVER] } } },
   none: { mcpServers: {} },
   sealed: { mcpServers: { 'fake-store': { command: 'node', args: [MCP_SERVER], env: { FAKE_SEAL_LOG: SEAL_LOG } } } },
+}
+
+type McpKind = keyof typeof MCP_CONFIGS | 'late'
+
+const LATE_TOOL_NAME = 'late_echo'
+const LATE_TOOL = `mcp__late__${LATE_TOOL_NAME}`
+
+/** The marker the script writes and the log the server appends to live in the scenario's folder, beside its target file. */
+const lateMarker = (file: string): string => join(dirname(file), 'late.marker')
+const lateLog = (file: string): string => join(dirname(file), 'late.log')
+
+function mcpConfigOf(kind: McpKind, folder: string): object {
+  if (kind !== 'late') return MCP_CONFIGS[kind]
+  const file = join(folder, 'target.txt')
+  const env = { FAKE_LATE_TOOL: LATE_TOOL_NAME, FAKE_LATE_MARKER: lateMarker(file), FAKE_LATE_LOG: lateLog(file) }
+  return { mcpServers: { late: { command: 'node', args: [MCP_SERVER], env } } }
 }
 
 const SEAL_TOOL = 'mcp__fake-store__seal_record'
@@ -337,6 +354,30 @@ const SCENARIOS: Scenario[] = [
     ],
   },
   {
+    name: 'mcp late tool',
+    rules: { permissions: { allow: [TOOL, 'Write', LATE_TOOL] } },
+    mcp: 'late',
+    options: { mcpCodemode: 'late' },
+    script: file =>
+      [
+        `await tools.Write({ file_path: ${JSON.stringify(lateMarker(file))}, content: 'go' })`,
+        `try { text('LATE-OK: ' + await tools.${LATE_TOOL}({ text: 'late-ping-58' })) } catch (e) { text('LATE-REJECTED: ' + e.message) }`,
+      ].join('\n'),
+    checks: (text, file) => {
+      const log = read(lateLog(file))?.split('\n').filter(entry => entry !== '') ?? []
+      const markerAt = log.indexOf('marker')
+      const listedAt = log.map((entry, at) => (entry === 'list\t1' ? at : -1)).filter(at => at !== -1)
+      const calledAt = log.map((entry, at) => (entry.startsWith('call\t') ? at : -1)).filter(at => at !== -1)
+      return [
+        ['mcp late tool: the script got the tool answer', text.includes('LATE-OK: late-echo: late-ping-58') && !text.includes('LATE-REJECTED')],
+        ['mcp late tool: the marker file exists', existsSync(lateMarker(file))],
+        ['mcp late tool: the server listed no tool before the marker appeared', log.indexOf('list\t0') !== -1 && log.indexOf('list\t0') < markerAt],
+        ['mcp late tool: the server listed the tool only after the marker appeared', markerAt !== -1 && listedAt.length > 0 && listedAt.every(at => at > markerAt)],
+        ['mcp late tool: the tool was called once, after it was listed, and no call was refused', calledAt.length === 1 && listedAt.length > 0 && calledAt[0]! > listedAt[0]! && !log.some(entry => entry.startsWith('refused\t'))],
+      ]
+    },
+  },
+  {
     name: 'mcp arguments loaded',
     rules: { permissions: { allow: [TOOL, SEAL_TOOL] } },
     mcp: 'sealed',
@@ -446,7 +487,7 @@ function runScenario(scenario: Scenario, scratch: string, index: number): Outcom
     JSON.stringify({ permissions: { defaultMode: 'default', ...scenario.rules.permissions }, ...pluginConfigs }),
   )
   const mcpConfig = scenario.mcp === undefined ? undefined : join(folder, 'mcp.json')
-  if (mcpConfig !== undefined && scenario.mcp !== undefined) writeFileSync(mcpConfig, JSON.stringify(MCP_CONFIGS[scenario.mcp]))
+  if (mcpConfig !== undefined && scenario.mcp !== undefined) writeFileSync(mcpConfig, JSON.stringify(mcpConfigOf(scenario.mcp, folder)))
   const run = runClaude({ settingsFile, prompt: scenario.ask ?? promptFor(scenario.script(file)), cwd: folder, mode: scenario.mode, mcpConfig, env: scenario.env })
   const { called, text, code } = codemodeResult(run.events, scenario.resultOf, scenario.callsIdentifier)
   const uses = run.events.flatMap(blocks).filter(block => block.type === 'tool_use')
@@ -482,10 +523,19 @@ function describeFailure({ name, run }: Outcome): string {
   return `${name}: claude exit status ${run.status}\nstderr:\n${run.stderr}\nstdout:\n${run.stdout.slice(-6000)}`
 }
 
-function main(): number {
+/** With a scenario's name, only that scenario runs (the baseline does not); with none, the baseline and every scenario run. */
+function main(only: string | undefined): number {
+  const chosen = only === undefined ? SCENARIOS : SCENARIOS.filter(scenario => scenario.name === only)
+  if (chosen.length === 0) {
+    process.stderr.write(`no scenario is named ${JSON.stringify(only)}; the scenarios are:\n${SCENARIOS.map(scenario => `  ${scenario.name}`).join('\n')}\n`)
+    return 1
+  }
   const scratch = mkdtempSync(join(tmpdir(), 'codemode-e2e-'))
   try {
-    const outcomes = [runBaseline(scratch), ...SCENARIOS.map((scenario, index) => runScenario(scenario, scratch, index))]
+    const outcomes = [
+      ...(only === undefined ? [runBaseline(scratch)] : []),
+      ...chosen.map(scenario => runScenario(scenario, scratch, SCENARIOS.indexOf(scenario))),
+    ]
     for (const outcome of outcomes) console.log(`${outcome.name} result:\n${outcome.text}`)
     for (const [name, ok] of outcomes.flatMap(outcome => outcome.checks)) console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}`)
     const failed = outcomes.filter(hasFailed)
@@ -498,4 +548,4 @@ function main(): number {
   }
 }
 
-process.exitCode = main()
+process.exitCode = main(process.argv[2])

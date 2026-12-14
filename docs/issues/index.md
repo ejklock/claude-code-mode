@@ -10,9 +10,6 @@
 * [0016 — The codemode tool declares the four MCP tool hints once the mods API takes them, and a check tells the day it does](0016-the-codemode-tool-declares-the-four-mcp-tool-hints-once-the-mods-api-takes-them-and-a-check-tells-the-day-it-does.md) - open
 * [0033 — The guideline steers inline Python and Node data scripts into JavaScript codemode, measured after 30 days](0033-the-guideline-steers-inline-python-and-node-data-scripts-into-javascript-codemode-measured-after-30-days.md) - open
 * [0038 — The codemode child refuses a node older than 22.19 with a clear line and a nodePath option picks the node](0038-the-codemode-child-refuses-a-node-older-than-22-19-with-a-clear-line-and-a-nodepath-option-picks-the-node.md) - open
-* [0040 — pi-codemode moves from 1.7.0 to 1.10.0, whose only declared change is support for namespaces whose tools arrive while a script runs](0040-pi-codemode-moves-from-1-7-0-to-1-10-0-whose-only-declared-change-is-support-for-namespaces-whose-tools-arrive-while-a-script-runs.md) - open
-* [0041 — A script finds tools through pi-codemode's discovery globals and the per-request tool sections shrink](0041-a-script-finds-tools-through-pi-codemode-s-discovery-globals-and-the-per-request-tool-sections-shrink.md) - open
-* [0042 — A script's call to a tool of an MCP server still connecting waits for the server instead of failing as an unknown tool](0042-a-script-s-call-to-a-tool-of-an-mcp-server-still-connecting-waits-for-the-server-instead-of-failing-as-an-unknown-tool.md) - open
 
 ## Closed
 
@@ -47,3 +44,6 @@
 * [0036 — The plugin nudges the model to codemode at session start and after a run of separate read-only calls](0036-the-plugin-nudges-the-model-to-codemode-at-session-start-and-after-a-run-of-separate-read-only-calls.md) - closed
 * [0037 — Release prebuilt codemode-nudge binaries and fetch the pinned one from a hook shim](0037-release-prebuilt-codemode-nudge-binaries-and-fetch-the-pinned-one-from-a-hook-shim.md) - closed
 * [0039 — The bridge drops git -C to the session's directory, the Bash guidance names the real refusal reasons, and a script reads the Bash tool's TMPDIR](0039-the-bridge-drops-git-c-to-the-session-s-directory-the-bash-guidance-names-the-real-refusal-reasons-and-a-script-reads-the-bash-tool-s-tmpdir.md) - closed
+* [0040 — pi-codemode moves from 1.7.0 to 1.10.0, whose only declared change is support for namespaces whose tools arrive while a script runs](0040-pi-codemode-moves-from-1-7-0-to-1-10-0-whose-only-declared-change-is-support-for-namespaces-whose-tools-arrive-while-a-script-runs.md) - closed
+* [0041 — A script finds tools through pi-codemode's discovery globals and the per-request tool sections shrink](0041-a-script-finds-tools-through-pi-codemode-s-discovery-globals-and-the-per-request-tool-sections-shrink.md) - closed
+* [0042 — A script's call to a tool of an MCP server still connecting waits for the server instead of failing as an unknown tool](0042-a-script-s-call-to-a-tool-of-an-mcp-server-still-connecting-waits-for-the-server-instead-of-failing-as-an-unknown-tool.md) - closed

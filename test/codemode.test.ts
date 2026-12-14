@@ -2,7 +2,7 @@ import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { CALL_LIMIT, CallLedger, CodemodeBridge, thrownOutcome } from '../hooks/bridge.ts'
+import { CALL_LIMIT, CLOSING_GRACE_MS, CallLedger, CodemodeBridge, thrownOutcome } from '../hooks/bridge.ts'
 import type { BridgeHost, TmpdirState } from '../hooks/bridge.ts'
 import { exposureSync } from '../hooks/expose.ts'
 import { readExposure } from '../hooks/exposure.ts'
@@ -610,6 +610,17 @@ type Listed = { name: string; description: string; mcp: boolean }
 
 const ECHO: Listed = { name: 'mcp__fake__echo', description: 'Echoes text.', mcp: true }
 
+/** The refusal of a call at once, when its server is connected and shows no such tool. */
+const connectedWithoutTool = (server: string, tool: string): string =>
+  `MCP server ${server} is connected and offers codemode no tool ${tool}: the server has no such tool, or it is hidden from codemode`
+
+/** The failure ledger cuts a call's detail at 120 characters; a refusal is looked for by its first 100. */
+const LEDGER_DETAIL_PREFIX = 100
+
+/** The refusal of a call whose tool never joined the session's visible list. */
+const neverListed = (tool: string): string =>
+  `MCP tool ${tool} did not appear in the session's tool list within 15 seconds: its server is not connected, it is hidden from codemode, or the list could not be read`
+
 /**
  * Stands in for the session's tool list and for the MCP tool `mcp__fake__echo`;
  * `inputs` holds what the echo tool received and `otherCalls` any other MCP tool called.
@@ -661,8 +672,8 @@ describe('MCP nested calls', () => {
     expect(mcp.inputs).toEqual([])
   })
 
-  test('Proves C2: an mcp name outside this run list is refused before any tool call', async ($, on) => {
-    const ghost: string = 'mcp__ghost__run'
+  test('an mcp name of a connected server that lists no such tool is refused before any tool call', async ($, on) => {
+    const ghost: string = 'mcp__fake__ghost'
     const mcp = standInMcp(on, [ECHO])
     const stand = standIn(on, {
       pieces: [listening, call(1, ghost, {}), { waitForPosts: 1 }, done('after')],
@@ -671,8 +682,9 @@ describe('MCP nested calls', () => {
     expect(stand.posts[0]?.body).toEqual({
       id: 1,
       ok: false,
-      error: `tool ${ghost} is not available to codemode scripts`,
+      error: connectedWithoutTool('fake', ghost),
     })
+    expect(stand.checks).toEqual([])
     expect(mcp.otherCalls).toEqual([])
   })
 
@@ -902,6 +914,8 @@ describe('the codemode description', () => {
     expect(answer.description).toContain('`text(value)`')
     expect(answer.description).toContain('`exit()`')
     expect(answer.description).toContain('`ALL_TOOLS`')
+    expect(answer.description).toContain("`await api('<server or tool name>')`")
+    expect(answer.description).not.toContain('Each nested tool has a section')
     expect(answer.description).not.toContain('Nested tools:')
     expect(answer.description.length).toBeLessThanOrEqual(2048)
   })
@@ -985,12 +999,14 @@ describe('the sections follow the connected tools', () => {
     expect(registered).toHaveLength(1)
     expect(registered[0]?.description).toBe(describeCodemode())
     expect(registered[0]?.description).not.toContain('### ')
-    expect(registered[0]?.code).toContain('### `mcp__fake__echo`')
-    expect(registered[0]?.code).toContain('## fake')
+    expect(registered[0]?.description).toContain("`await api('<server or tool name>')`")
+    expect(registered[0]?.code).toContain('- `mcp__fake` (1 tool): `echo`')
+    expect(registered[0]?.code).not.toContain('Echoes text.')
+    expect(registered[0]?.code).not.toContain('### `mcp__fake__echo`')
     expect(registered[0]?.code).toContain('### `Read`')
   })
 
-  test('Proves C3: a tool that connects later is registered with its section at the next turn', async ($, on) => {
+  test('a tool that connects later is registered with its server line at the next turn', async ($, on) => {
     let listed: Listed[] = []
     const registered = standInRegistration(on, () => listed)
     await startSession($)
@@ -998,7 +1014,8 @@ describe('the sections follow the connected tools', () => {
     await startTurn($, 't1')
     expect(registered).toHaveLength(2)
     expect(registered[0]?.code).not.toContain('mcp__fake__echo')
-    expect(registered[1]?.code).toContain('### `mcp__fake__echo`')
+    expect(registered[1]?.code).toContain('- `mcp__fake` (1 tool): `echo`')
+    expect(registered[1]?.code).not.toContain('Echoes text.')
   })
 
   test('Proves C3: unchanged tools register nothing again', async ($, on) => {
@@ -1034,9 +1051,9 @@ describe('the codemode description names the TMPDIR global', () => {
     )
   })
 
-  test('the tool description is unchanged, within the cap, and does not name the global', () => {
+  test('the tool description is within the cap and does not name the global', () => {
     const description = describeCodemode()
-    expect(description.length).toBe(2008)
+    expect(description.length).toBe(2018)
     expect(description.length).toBeLessThanOrEqual(DESCRIPTION_CAP)
     expect(description).not.toContain('TMPDIR')
   })
@@ -1796,11 +1813,11 @@ describe('the hidden mode, tool.check', () => {
 describe('the hidden mode, script side', () => {
   const HIDDEN_ECHO = { options: { mcpHidden: 'fake__echo' } }
 
-  test('Proves C3: the sections omit the hidden tool and keep another', HIDDEN_ECHO, async ($, on) => {
+  test('the server line omits the hidden tool, does not count it and keeps another', HIDDEN_ECHO, async ($, on) => {
     const registered = standInRegistration(on, () => [ECHO, OTHER_FAKE])
     await startSession($)
-    expect(registered[0]?.code).not.toContain('mcp__fake__echo')
-    expect(registered[0]?.code).toContain('### `mcp__fake__other`')
+    expect(registered[0]?.code).not.toContain('echo')
+    expect(registered[0]?.code).toContain('- `mcp__fake` (1 tool): `other`')
   })
 
   test('Proves C3: the tool list handed to the child omits the hidden tool', HIDDEN_ECHO, async ($, on) => {
@@ -1818,11 +1835,10 @@ describe('the hidden mode, script side', () => {
     expect(mcp.inputs).toEqual([])
   })
 
-  test('Proves C3: with no options the sections keep every tool', async ($, on) => {
+  test('with no options the server line keeps every tool', async ($, on) => {
     const registered = standInRegistration(on, () => [ECHO, OTHER_FAKE])
     await startSession($)
-    expect(registered[0]?.code).toContain('### `mcp__fake__echo`')
-    expect(registered[0]?.code).toContain('### `mcp__fake__other`')
+    expect(registered[0]?.code).toContain('- `mcp__fake` (2 tools): `echo`, `other`')
   })
 
   test('Proves C3: with no options the child gets every tool', async ($, on) => {
@@ -3304,5 +3320,388 @@ describe('the temporary directory a session learns once', () => {
     await startSession($)
     const reply = await callCodemode($)
     expect(reply.deny).toBe(`boom\n\n${SECTION}\n${echoLine(1, 'one')}`)
+  })
+})
+
+describe('a call to an MCP tool that is not in the run list', () => {
+  const LATE: Listed = { name: 'mcp__late__search', description: 'Searches.', mcp: true }
+  const SEAL: Listed = { name: 'mcp__fake-store__seal_record', description: 'Seals records.', mcp: true }
+  const NONE: Listed[] = []
+  const NOT_AVAILABLE = (tool: string): string => `tool ${tool} is not available to codemode scripts`
+
+  type Written = { tool: string; input?: Record<string, unknown> }
+  type Trial = {
+    /** What the bridge POSTed back for each call, in order. */
+    posts: Record<string, unknown>[]
+    /** The tools the engine was asked to check, with their input. */
+    checks: { tool: string; input: Record<string, unknown> }[]
+    /** What reached the tool call, in order. */
+    ran: Record<string, unknown>[]
+    /** Times the session's tool list was read, the read before the run starts included. */
+    reads: number
+    /** The pauses the bridge asked for, in milliseconds. */
+    sleeps: number[]
+    /** The failure text the model reads; empty when the script ended well. */
+    failure: string
+  }
+
+  type Options = {
+    calls: Written[]
+    /** What the tool list holds at read `n`: read 0 is the one before the run starts; a throw makes that read fail. */
+    listing: (read: number) => Listed[] | Error
+    verdict?: BridgeHost['checkTool']
+    /** The script ends after this many pauses began, instead of after its answers. */
+    endsAfterSleeps?: number
+    /** The script ends with an error, so the failure ledger is read. */
+    fails?: true
+    /** The read with this number answers only once the run has closed, as a read in flight when the script ends does. */
+    holdsRead?: number
+    /** The pause with this number (from 1) rejects with `the clock is gone`. */
+    rejectsPause?: number
+    /** The child sends its calls after its closing line instead of before it. */
+    callsAfterDone?: true
+  }
+
+  /** Lets queued continuations run, so a line the child writes during a pause is read before the pause ends. */
+  async function settle(): Promise<void> {
+    for (let turn = 0; turn < 50; turn += 1) await Promise.resolve()
+  }
+
+  /** Whether the state the script waits for before it ends has been reached. */
+  function awaitedStateReached(options: Options, result: Trial): boolean {
+    if (options.callsAfterDone === true) return true
+    if (options.holdsRead !== undefined) return result.reads > options.holdsRead
+    return options.endsAfterSleeps === undefined ? result.posts.length >= options.calls.length : result.sleeps.length >= options.endsAfterSleeps
+  }
+
+  /** One read of the tool list: counted, answered as `options.listing` says, and held back until the run closed when it is the held one. */
+  async function readList(options: Options, result: Trial, runClosed: Promise<void>): Promise<Listed[]> {
+    const read = result.reads
+    const listed = options.listing(read)
+    result.reads += 1
+    if (read === options.holdsRead) {
+      await runClosed
+      await settle()
+    }
+    if (listed instanceof Error) throw listed
+    return listed
+  }
+
+  /** One pause, which ends at once unless it is the one `options.rejectsPause` names. The grace a failed run waits for stray calls is not a pause of the wait. */
+  async function pause(options: Options, result: Trial, ms: number): Promise<void> {
+    if (ms === CLOSING_GRACE_MS) return settle()
+    result.sleeps.push(ms)
+    await settle()
+    if (result.sleeps.length === options.rejectsPause) throw new Error('the clock is gone')
+  }
+
+  /** Runs one script through the bridge over a typed host whose tool list changes read by read and whose pauses end at once. */
+  async function trial(options: Options): Promise<Trial> {
+    const result: Trial = { posts: [], checks: [], ran: [], reads: 0, sleeps: [], failure: '' }
+    const ending = options.fails === true ? failedDone('caught') : done('ok')
+    let releaseHeld: () => void = () => undefined
+    const runClosed = new Promise<void>(resolve => {
+      releaseHeld = resolve
+    })
+    const host: BridgeHost = {
+      pluginRoot: '/plugin',
+      nodeCommand: 'node',
+      spawn: (async function* () {
+        const callLines = options.calls.map((written, index) => ({ stream: 'stdout' as const, text: call(index + 1, written.tool, written.input ?? {}) }))
+        yield { stream: 'stdout' as const, text: listening }
+        if (options.callsAfterDone !== true) yield* callLines
+        // Bounded, so a bridge that never reaches the awaited state fails the test instead of hanging it.
+        for (let turn = 0; turn < 2_000 && !awaitedStateReached(options, result); turn += 1) await settle()
+        yield { stream: 'stdout' as const, text: ending }
+        if (options.callsAfterDone === true) {
+          yield* callLines
+          for (let turn = 0; turn < 2_000 && result.posts.length < callLines.length; turn += 1) await settle()
+        }
+        // The bridge asks for the next line only after it has taken the closing one.
+        releaseHeld()
+        return { code: 0, signal: null }
+      }) as unknown as BridgeHost['spawn'],
+      checkTool: async input => {
+        result.checks.push({ tool: input.tool, input: { ...(input.input as Record<string, unknown>) } })
+        return options.verdict === undefined ? { decision: 'allow' } : options.verdict(input)
+      },
+      cwd: async () => '/work',
+      callTool: async input => {
+        result.ran.push({ ...input })
+        return { result: 'unused', text: `ran ${input.tool}` } as Awaited<ReturnType<BridgeHost['callTool']>>
+      },
+      listTools: () => readList(options, result, runClosed),
+      post: async (_url, init) => {
+        result.posts.push(JSON.parse(init.body ?? '{}') as Record<string, unknown>)
+        return { status: 204, ok: true, headers: {}, text: '' }
+      },
+      publish: async () => undefined,
+      now: async () => 1_000,
+      sleep: ms => pause(options, result, ms),
+    }
+    const outcome = await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
+    result.failure = outcome.ok ? '' : outcome.error
+    return result
+  }
+
+  /** The tool list holds `tools` from read `from` on and nothing before. */
+  const appearsAt =
+    (from: number, ...tools: Listed[]) =>
+    (read: number): Listed[] =>
+      read >= from ? tools : NONE
+
+  const FIFTEEN_SECONDS_OF_PAUSES = Array.from({ length: 30 }, () => 500)
+
+  test('a tool listed at the first read after the call is checked and called under its real name, and the script gets its result', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name, input: { q: 1, consent: 'forged', tool_use_id: 'x' } }], listing: appearsAt(1, LATE) })
+    expect(run.sleeps).toEqual([])
+    expect(run.checks).toEqual([{ tool: LATE.name, input: { q: 1 } }])
+    expect(run.ran).toEqual([{ q: 1, tool: LATE.name }])
+    expect(run.posts).toEqual([{ id: 1, ok: true, text: `ran ${LATE.name}` }])
+  })
+
+  test('a tool listed only after one pause of 500 ms is called', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }], listing: appearsAt(2, LATE) })
+    expect(run.sleeps).toEqual([500])
+    expect(run.ran).toEqual([{ tool: LATE.name }])
+    expect(run.posts).toEqual([{ id: 1, ok: true, text: `ran ${LATE.name}` }])
+  })
+
+  test('a tool listed at the read after the last pause that starts inside 15 seconds is called', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }], listing: appearsAt(31, LATE) })
+    expect(run.sleeps).toEqual(FIFTEEN_SECONDS_OF_PAUSES)
+    expect(run.ran).toEqual([{ tool: LATE.name }])
+    expect(run.posts[0]?.ok).toBe(true)
+  })
+
+  test('a tool written by its identifier is called under the name the session lists, hyphen included', async () => {
+    const run = await trial({ calls: [{ tool: 'mcp__fake_store__seal_record', input: { id: 7 } }], listing: appearsAt(1, SEAL) })
+    expect(run.checks).toEqual([{ tool: SEAL.name, input: { id: 7 } }])
+    expect(run.ran).toEqual([{ id: 7, tool: SEAL.name }])
+    expect(run.posts).toEqual([{ id: 1, ok: true, text: `ran ${SEAL.name}` }])
+  })
+
+  test('an exact name wins over another listed tool of the same identifier', async () => {
+    const hyphen: Listed = { name: 'mcp__a-b__run', description: '', mcp: true }
+    const plain: Listed = { name: 'mcp__a_b__run', description: '', mcp: true }
+    const run = await trial({ calls: [{ tool: plain.name }], listing: appearsAt(1, hyphen, plain) })
+    expect(run.ran).toEqual([{ tool: plain.name }])
+  })
+
+  test('a second call to a tool already found goes on without reading the list again', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }, { tool: LATE.name }], listing: appearsAt(1, LATE) })
+    expect(run.reads).toBe(2)
+    expect(run.ran).toEqual([{ tool: LATE.name }, { tool: LATE.name }])
+  })
+
+  test('a deny verdict for the late tool refuses it with the reason and never calls it', async () => {
+    const run = await trial({
+      calls: [{ tool: LATE.name }],
+      listing: appearsAt(2, LATE),
+      verdict: async () => ({ decision: 'deny', reason: 'search is denied' }),
+      fails: true,
+    })
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: `${LATE.name}: search is denied` }])
+    expect(run.ran).toEqual([])
+    expect(run.failure).toContain(`#1 ${LATE.name} {} — denied: ${LATE.name}: search is denied`)
+  })
+
+  test('an ask verdict for the late tool is refused with its reason and never called', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }], listing: appearsAt(1, LATE), verdict: async () => ({ decision: 'ask', reason: 'needs a grant' }) })
+    expect(run.posts[0]?.ok).toBe(false)
+    expect(String(run.posts[0]?.error)).toMatch(new RegExp(`^${LATE.name}: needs a grant `))
+    expect(run.ran).toEqual([])
+  })
+
+  test('a tool that never appears is refused after 15 seconds of pauses, with no read past the bound, and the ledger lists it denied', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name, input: { q: 1 } }], listing: () => NONE, fails: true })
+    expect(run.sleeps).toEqual(FIFTEEN_SECONDS_OF_PAUSES)
+    expect(run.reads).toBe(32)
+    expect(run.ran).toEqual([])
+    expect(run.checks).toEqual([])
+    expect(run.posts).toEqual([
+      {
+        id: 1,
+        ok: false,
+        error: neverListed(LATE.name),
+      },
+    ])
+    expect(run.failure).toContain(`#1 ${LATE.name} {"q":1} — denied: ${neverListed(LATE.name).slice(0, LEDGER_DETAIL_PREFIX)}`)
+  })
+
+  test('a tool of a server that lists another tool is refused at once, naming the server and the tool', async () => {
+    const run = await trial({ calls: [{ tool: 'mcp__fake__missing' }], listing: () => [ECHO], fails: true })
+    expect(run.sleeps).toEqual([])
+    expect(run.ran).toEqual([])
+    expect(run.checks).toEqual([])
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: connectedWithoutTool('fake', 'mcp__fake__missing') }])
+    expect(run.failure).toContain(`#1 mcp__fake__missing {} — denied: ${connectedWithoutTool('fake', 'mcp__fake__missing').slice(0, LEDGER_DETAIL_PREFIX)}`)
+  })
+
+  test('a server is told apart from another by its identifier, so a hyphenated server counts as connected', async () => {
+    const run = await trial({ calls: [{ tool: 'mcp__fake_store__missing' }], listing: () => [SEAL] })
+    expect(run.sleeps).toEqual([])
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: connectedWithoutTool('fake_store', 'mcp__fake_store__missing') }])
+  })
+
+  test('a server that connects during the wait with other tools ends the wait at that read', async () => {
+    const run = await trial({ calls: [{ tool: 'mcp__fake__missing' }], listing: appearsAt(2, ECHO) })
+    expect(run.sleeps).toEqual([500])
+    expect(run.ran).toEqual([])
+    expect(run.posts[0]?.error).toBe(connectedWithoutTool('fake', 'mcp__fake__missing'))
+  })
+
+  test('two listed tools with the same identifier and no exact match are refused at once, both named', async () => {
+    const hyphen: Listed = { name: 'mcp__a-b__run', description: '', mcp: true }
+    const dotted: Listed = { name: 'mcp__a.b__run', description: '', mcp: true }
+    const run = await trial({ calls: [{ tool: 'mcp__a_b__run' }], listing: () => [hyphen, dotted] })
+    expect(run.sleeps).toEqual([])
+    expect(run.ran).toEqual([])
+    expect(run.checks).toEqual([])
+    expect(run.posts[0]?.ok).toBe(false)
+    expect(run.posts[0]?.error).toContain('mcp__a_b__run')
+    expect(run.posts[0]?.error).toContain('mcp__a-b__run')
+    expect(run.posts[0]?.error).toContain('mcp__a.b__run')
+  })
+
+  test('a name that does not start with mcp__ is refused at once as not available, with no read of the list', async () => {
+    const run = await trial({ calls: [{ tool: 'Nope' }], listing: () => [ECHO] })
+    expect(run.sleeps).toEqual([])
+    expect(run.reads).toBe(1)
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: NOT_AVAILABLE('Nope') }])
+  })
+
+  test('the codemode tool, by name or by its script identifier, is refused at once and never waited for', async () => {
+    const byIdentifier = 'mcp__codemode_-codemode'
+    const run = await trial({ calls: [{ tool: CODEMODE }, { tool: byIdentifier }], listing: () => NONE })
+    expect(run.sleeps).toEqual([])
+    expect(run.reads).toBe(1)
+    expect(run.ran).toEqual([])
+    expect(run.posts).toEqual([
+      { id: 1, ok: false, error: NOT_AVAILABLE(CODEMODE) },
+      { id: 2, ok: false, error: NOT_AVAILABLE(byIdentifier) },
+    ])
+  })
+
+  test('a list read that throws during the wait counts as not listed and the wait goes on', async () => {
+    const run = await trial({
+      calls: [{ tool: LATE.name }],
+      listing: read => (read === 1 ? new Error('the list is gone') : read === 3 ? [LATE] : NONE),
+    })
+    expect(run.sleeps).toEqual([500, 500])
+    expect(run.ran).toEqual([{ tool: LATE.name }])
+  })
+
+  test('a list that throws at every read ends in the refusal after 15 seconds', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }], listing: read => (read === 0 ? NONE : new Error('the list is gone')) })
+    expect(run.sleeps).toEqual(FIFTEEN_SECONDS_OF_PAUSES)
+    expect(run.posts[0]?.error).toBe(neverListed(LATE.name))
+  })
+
+  test('a run that closes during the wait reads the list no more and calls nothing', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }], listing: appearsAt(2, LATE), endsAfterSleeps: 1 })
+    expect(run.sleeps).toEqual([500])
+    expect(run.reads).toBe(2)
+    expect(run.ran).toEqual([])
+    expect(run.checks).toEqual([])
+  })
+
+  test('a run that closes while a read is in flight, and the read lists the tool, runs no check and no call', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }], listing: appearsAt(1, LATE), holdsRead: 1 })
+    expect(run.reads).toBe(2)
+    expect(run.sleeps).toEqual([])
+    expect(run.checks).toEqual([])
+    expect(run.ran).toEqual([])
+  })
+
+  test('a run that closes while a later read is in flight, and the read lists the tool, runs no check and no call', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }], listing: appearsAt(2, LATE), holdsRead: 2 })
+    expect(run.reads).toBe(3)
+    expect(run.sleeps).toEqual([500])
+    expect(run.checks).toEqual([])
+    expect(run.ran).toEqual([])
+  })
+
+  const AX: Listed = { name: 'mcp__a__x', description: '', mcp: true }
+  const ABC: Listed = { name: 'mcp__a__b__c', description: '', mcp: true }
+
+  test('a name with more than one __ after mcp__ is waited for although a server named by its first part lists another tool', async () => {
+    const run = await trial({ calls: [{ tool: ABC.name, input: { q: 1 } }], listing: read => (read < 3 ? [AX] : [AX, ABC]) })
+    expect(run.sleeps).toEqual([500, 500])
+    expect(run.checks).toEqual([{ tool: ABC.name, input: { q: 1 } }])
+    expect(run.ran).toEqual([{ q: 1, tool: ABC.name }])
+    expect(run.posts).toEqual([{ id: 1, ok: true, text: `ran ${ABC.name}` }])
+  })
+
+  test('a name with more than one __ after mcp__ that is never listed is refused after 15 seconds with the bound message', async () => {
+    const run = await trial({ calls: [{ tool: ABC.name }], listing: () => [AX], fails: true })
+    expect(run.sleeps).toEqual(FIFTEEN_SECONDS_OF_PAUSES)
+    expect(run.checks).toEqual([])
+    expect(run.ran).toEqual([])
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: neverListed(ABC.name) }])
+  })
+
+  test('a name with one __ after the server of a connected server that lists another tool is refused with no pause', async () => {
+    const run = await trial({ calls: [{ tool: 'mcp__a__c' }], listing: () => [AX] })
+    expect(run.sleeps).toEqual([])
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: connectedWithoutTool('a', 'mcp__a__c') }])
+  })
+
+  test('a pause that rejects on the first try refuses the call once with its error, with no further read, check or call', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }], listing: () => NONE, rejectsPause: 1, fails: true })
+    const reason = `MCP tool ${LATE.name} is not listed and could not be waited for: the clock is gone`
+    expect(run.sleeps).toEqual([500])
+    expect(run.reads).toBe(2)
+    expect(run.checks).toEqual([])
+    expect(run.ran).toEqual([])
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: reason }])
+    expect(run.failure).toContain(`#1 ${LATE.name} {} — denied: ${reason}`)
+  })
+
+  test('a call that arrives after the closing line, for a tool the list holds only at that read, runs no check and no call and is refused as ended', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name, input: { q: 1 } }], listing: appearsAt(1, LATE), callsAfterDone: true })
+    expect(run.reads).toBe(2)
+    expect(run.sleeps).toEqual([])
+    expect(run.checks).toEqual([])
+    expect(run.ran).toEqual([])
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: `MCP tool ${LATE.name}: the script ended before the tool appeared, so the call was not run` }])
+  })
+
+  test('a pause that rejects on a later try refuses the call once with its error, with no further read, check or call', async () => {
+    const run = await trial({ calls: [{ tool: LATE.name }], listing: () => NONE, rejectsPause: 3, fails: true })
+    const reason = `MCP tool ${LATE.name} is not listed and could not be waited for: the clock is gone`
+    expect(run.sleeps).toEqual([500, 500, 500])
+    expect(run.reads).toBe(4)
+    expect(run.checks).toEqual([])
+    expect(run.ran).toEqual([])
+    expect(run.posts).toEqual([{ id: 1, ok: false, error: reason }])
+    expect(run.failure).toContain(`#1 ${LATE.name} {} — denied: ${reason}`)
+  })
+})
+
+describe('a call to a hidden MCP tool from a script', () => {
+  const HIDDEN_ECHO = { options: { mcpHidden: 'fake__echo' } }
+
+  test('is refused at once while the server has another visible tool, naming the server and the tool, and never runs', HIDDEN_ECHO, async ($, on) => {
+    const mcp = standInMcp(on, [ECHO, OTHER_FAKE])
+    const stand = standIn(on, { pieces: [listening, call(1, ECHO.name, { text: 'hi' }), { waitForPosts: 1 }, failedDone('caught')] })
+    const reply = await callCodemode($)
+    expect(stand.posts[0]?.body).toEqual({ id: 1, ok: false, error: connectedWithoutTool('fake', ECHO.name) })
+    expect(stand.checks.filter(check => check.tool === ECHO.name)).toEqual([])
+    expect(mcp.inputs).toEqual([])
+    expect(reply.deny).toContain(`#1 ${ECHO.name} {"text":"hi"} — denied: ${connectedWithoutTool('fake', ECHO.name).slice(0, LEDGER_DETAIL_PREFIX)}`)
+  })
+
+  test('is refused after 15 seconds when every tool of its server is hidden, and never checked or run', { options: { mcpHidden: 'fake' } }, async ($, on) => {
+    // The 30 pauses of the wait end at once.
+    on('clock.sleep', () => ({ value: undefined }))
+    on('clock.now', () => ({ value: 1_000 }))
+    const mcp = standInMcp(on, [ECHO, OTHER_FAKE])
+    const stand = standIn(on, { pieces: [listening, call(1, ECHO.name, { text: 'hi' }), { waitForPosts: 1 }, failedDone('caught')] })
+    const reply = await callCodemode($)
+    expect(stand.posts[0]?.body).toEqual({ id: 1, ok: false, error: neverListed(ECHO.name) })
+    expect(stand.checks.filter(check => check.tool === ECHO.name)).toEqual([])
+    expect(mcp.inputs).toEqual([])
+    expect(reply.deny).toContain(`#1 ${ECHO.name} {"text":"hi"} — denied: ${neverListed(ECHO.name).slice(0, LEDGER_DETAIL_PREFIX)}`)
   })
 })

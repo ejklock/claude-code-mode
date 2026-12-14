@@ -157,7 +157,7 @@ In a script:
 | `await tools.ReadMcpResourceDirTool({ server, uri })` | Lists the resources under an MCP resource directory; resolves to the list. |
 | `await tools.WebFetch({ url, prompt, offset? })` | Fetches a web page and answers the prompt about it; resolves to the answer. |
 | `await tools.WebSearch({ query, allowed_domains?, blocked_domains? })` | Searches the web; the domain lists are arrays of strings; resolves to the results. |
-| `await tools.mcp__server__tool(args)` / `await tools["mcp__server__tool"](args)` | Calls a connected MCP tool by its full name; resolves to its text. A tool that is not connected is absent, and `ALL_TOOLS` lists those that are. |
+| `await tools.mcp__server__tool(args)` / `await tools["mcp__server__tool"](args)` | Calls an MCP tool by its full name; resolves to its text. A call to a tool the script's tool list lacks, such as one of a server that connects while the script runs, waits up to 15 seconds for the session to list it, then runs under the same permission check as any call. It is rejected at once when its server is connected and shows another tool but not this one, which holds only for a name of the shape `mcp__<server>__<tool>` with no further `__`, and rejected after 15 seconds, naming the tool, when it never appears. A hidden tool is rejected in both ways: at once when its server shows another tool, after 15 seconds otherwise. `await api('<server or tool name>')` or `await api({ query })` answers the connected tools that match, with their descriptions, and `ALL_TOOLS` lists them all. |
 | `TMPDIR` | The Bash tool's temporary directory, as a string, for building file paths by interpolation instead of writing `$TMPDIR`. It is `undefined` when it could not be read, for instance when the session does not allow the mod's own `printenv TMPDIR` call (see Permissions above); a script may still declare its own `TMPDIR`. |
 | `text(value)` / `console.log(value)` | Adds to the output that returns to the model. |
 
@@ -187,7 +187,7 @@ Each MCP server, or each of its tools, takes one of Pi's four exposure modes. Th
 
 | Mode | What the model sees | In a script |
 |---|---|---|
-| `codemode` | The tool is not declared up front. Its description tells the model to use it only through the codemode tool, and the codemode description lists it. | Callable. |
+| `codemode` | The tool is not declared up front. Its description tells the model to use it only through the codemode tool, and the codemode description lists its server on one line. | Callable. |
 | `deferred` | The tool is not declared until tool search loads it. | Callable. |
 | `direct` | The tool is declared with its full schema every turn, like a built-in tool. | Callable. |
 | `hidden` | Nothing. A direct call is refused. | Refused, and left out of `ALL_TOOLS`. |
@@ -218,7 +218,7 @@ Limits:
 - `deferred` takes effect only for a tool the engine is willing to defer. With `ENABLE_TOOL_SEARCH=auto`, the engine can keep a tool's schema in the request, and the model can call it directly.
 - A direct call to a `codemode` tool still runs, as in Pi. The mode keeps the model from seeing the tool; it does not refuse the call.
 - A `hidden` tool is refused for the model and missing from scripts.
-- A `codemode` tool stays in the codemode description, unlike Pi, because scripts here have no `searchTools()` or `describeTool()`.
+- The codemode description lists each connected MCP server on one line, with its tool names while the budget allows, and not its tools' descriptions; a script reads those with `api()`.
 
 The measurements, including the adoption runs and the subagent view, are in [issue 0011](docs/issues/0011-each-mcp-server-takes-one-of-pi-s-four-exposure-modes-from-the-plugin-settings-and-an-unset-server-keeps-claude-code-s-default.md).
 
@@ -232,6 +232,7 @@ npm test                   # the real child on a real socket, and invariants
 npm run typecheck
 cargo test --manifest-path shim/Cargo.toml   # the nudge hooks
 node scripts/e2e.ts        # headless end to end with claude -p (spends model tokens)
+node scripts/e2e.ts 'mcp late tool'  # one scenario alone, by its name
 node scripts/tasks-check.ts # whether the session declares the MCP tasks extension; run after a Claude Code upgrade (spends model tokens)
 sh scripts/install-check.sh # runs install.sh for real into a throwaway config (slow)
 node scripts/partial.ts --runs 3  # duplicated writes after a failed script, headless (spends model tokens)

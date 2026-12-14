@@ -2,7 +2,7 @@
 type: Issue
 title: A script's call to a tool of an MCP server still connecting waits for the server instead of failing as an unknown tool
 description: A nested call to a tool of an MCP server that is still connecting waits for it through pi-codemode's pending namespaces instead of failing, as the owner asked after the 1.10.0 reading.
-status: open
+status: closed
 timestamp: 2026-12-14T03:00:23Z
 ---
 
@@ -44,3 +44,11 @@ Approach: the child passes the runtime one pending namespace, `mcp`, whose calls
 
 - S1: a script's call to an MCP tool that connects during the run gets the tool's result; one that does not appear within 15 seconds is rejected by name | files: child/main.ts, hooks/bridge.ts, test/node/child.spec.ts, test/codemode.test.ts, README.md | after: none (blocked by slice S1 of [issue 0041](0041-a-script-finds-tools-through-pi-codemode-s-discovery-globals-and-the-per-request-tool-sections-shrink.md), which edits the same child file)
 - S2: one headless session with an MCP server that starts slowly shows a script's call to its tool answered | files: scripts/e2e.ts, test/fixtures | after: S1
+
+### Outcome
+
+Delivered in `2dcf81a` and `f7907fc`. A script's call to an MCP tool the run's list lacks waits up to 15 seconds for the session to list it and then runs under the same verdict and `$.tool.call` as any nested call; it is refused at once when its server is connected without it, after 15 seconds when it never appears, and never runs once the run has ended. A hidden tool is never found, since the lookup reads the visible list only.
+
+Proofs on the final tree: `claude plugin test .` 440 pass (the pauses, the bound, the refusals, the hidden tool through the `mcpHidden` setting, a run that ends during a list read); `npm test` 482 pass; `npm run typecheck` and `se-gates check` exit 0. The headless scenario `mcp late tool` passed its six checks in three runs on 2026-12-14, the full run of `node scripts/e2e.ts` among them: a real session's tool list changes during a run and the late call is accepted.
+
+Known limits, each in the Decision: the headless run does not show a pause of the bridge; a listed tool whose name holds a further `__` is read as a tool of the first server segment; a pending name in another spelling than the script identifier is not matched; each concurrent pending call reads the list on its own. A2 names the tool in the rejection, and the server only in the immediate refusal.

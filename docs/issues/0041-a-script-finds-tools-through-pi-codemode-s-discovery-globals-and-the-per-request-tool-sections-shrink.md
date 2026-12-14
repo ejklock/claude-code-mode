@@ -2,7 +2,7 @@
 type: Issue
 title: A script finds tools through pi-codemode's discovery globals and the per-request tool sections shrink
 description: Scripts get the discovery globals of pi-codemode (api, searchTools) to find tools by intent, so the tool sections sent on every request can shrink; the owner asked for it after the 1.10.0 reading.
-status: open
+status: closed
 timestamp: 2026-12-14T03:00:23Z
 ---
 
@@ -43,3 +43,13 @@ Approach: the child builds one discovery catalog per run from the tools it alrea
 
 - S1: inside a script, `api()`, `searchTools()`, `describeTool()` and `describeNamespace()` answer from the run's tools | files: child/main.ts, shared/protocol.ts, test/node/child.spec.ts | after: none
 - S2: the codemode tool tells the model about `api()`, and the `code` description lists each MCP server on one line instead of one section per tool | files: hooks/describe.ts, test/node/invariants.spec.ts, test/codemode.test.ts, README.md | after: S1
+
+### Outcome
+
+Delivered in `2dcf81a`. Inside a script `api()`, `searchTools()`, `describeTool()` and `describeNamespace()` answer from the tools the run declares, with one namespace per MCP server; the tool's description names `api()`; the `code` description lists each MCP server on one line instead of one section per MCP tool.
+
+A3, measured on 2026-12-14 with the 25 MCP tools of 9 servers of one owner session: the `code` description went from 12,369 to 2,670 characters (9,699 fewer), and the tool's own description from 2,008 to 2,018 of a cap of 2,048.
+
+Proofs on the final tree: `npm test` 482 pass, `claude plugin test .` 440 pass, `npm run typecheck` and `se-gates check` exit 0, `living-docs check docs` ok. One full run of `node scripts/e2e.ts` on 2026-12-14 passed 66 checks, with the four checks of `mcp arguments loaded` among them, although the model no longer reads a per-tool line; its three failed checks were all of `TMPDIR the Bash tool`, launched from a shell with no `TMPDIR`, and that scenario passed its four checks when run again with `TMPDIR` set.
+
+Not covered: `api()` answers no parameters for an MCP tool, since the engine gives none, so the ToolSearch step stays.

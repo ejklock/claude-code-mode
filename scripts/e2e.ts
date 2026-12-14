@@ -122,6 +122,8 @@ type Scenario = {
   script: (file: string) => string
   /** The file's content before the run; absent means no file. */
   seed?: string
+  /** The scenario's folder, and a second folder beside it, are made git repositories before the run. */
+  repository?: true
   /** A request in words, in place of the prompt that hands the model the script. */
   ask?: string
   /** The plugin's settings for this run, written under `pluginConfigs`. */
@@ -162,6 +164,9 @@ const ALPHA_TEXT = 'alpha-note-text-first'
 
 const LISTS_MCP_TOOL = `text('LISTED: ' + ALL_TOOLS.some(tool => tool.name === '${MCP_TOOL}'))`
 
+/** A second git repository beside the scenario's folder, not inside it: the folder is the session's directory. */
+const otherRepository = (file: string): string => `${dirname(file)}-other`
+
 const SCENARIOS: Scenario[] = [
   {
     name: 'rules allow',
@@ -178,6 +183,24 @@ const SCENARIOS: Scenario[] = [
       ['rules allow: the script read its own write', text.includes('FIRST:') && text.includes('alpha-original')],
       ['rules allow: the script read the edited text back', text.includes('SECOND:') && text.includes('beta-edited')],
       ['rules allow: the file on disk holds the edited text', read(file)?.includes('beta-edited') === true],
+    ],
+  },
+  {
+    name: 'git -C the session directory',
+    rules: { permissions: { allow: ['Bash(git status:*)', TOOL] } },
+    repository: true,
+    script: file =>
+      [
+        `const folder = ${JSON.stringify(dirname(file))}`,
+        `const other = ${JSON.stringify(otherRepository(file))}`,
+        `try { const out = await tools.Bash({ command: 'git -C ' + folder + ' status --short' }); text('STATUS-RAN: ' + out); text('STATUS-NAMES-SETTINGS: ' + out.includes('settings.json')) } catch (e) { text('DENIAL: ' + e.message) }`,
+        `try { text('OTHER-RAN: ' + await tools.Bash({ command: 'git -C ' + other + ' status --short' })) } catch (e) { text('OTHER-REFUSED: ' + e.message) }`,
+      ].join('\n'),
+    checks: text => [
+      ['git -C the session directory: the nested call ran', text.includes('STATUS-RAN:')],
+      ['git -C the session directory: no refusal was printed for it', !text.includes('DENIAL:')],
+      ['git -C the session directory: git status ran in the scenario folder', text.includes('STATUS-NAMES-SETTINGS: true')],
+      ['git -C another repository: the call was refused', text.includes('OTHER-REFUSED:') && !text.includes('OTHER-RAN:')],
     ],
   },
   {
@@ -393,6 +416,10 @@ function runScenario(scenario: Scenario, scratch: string, index: number): Outcom
   const folder = mkdtempSync(join(scratch, `scenario-${index}-`))
   const file = join(folder, 'target.txt')
   if (scenario.seed !== undefined) writeFileSync(file, scenario.seed)
+  if (scenario.repository === true) {
+    spawnSync('git', ['init', '--quiet', folder], { stdio: 'ignore' })
+    spawnSync('git', ['init', '--quiet', otherRepository(file)], { stdio: 'ignore' })
+  }
   const settingsFile = join(folder, 'settings.json')
   // The session's ambient default mode may allow writes, so each scenario names the stock one.
   const pluginConfigs = scenario.options === undefined ? {} : { pluginConfigs: { codemode: { options: scenario.options } } }

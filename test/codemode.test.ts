@@ -320,6 +320,7 @@ describe('the engine verdict before a nested call', () => {
         return { code: 0, signal: null }
       }) as unknown as BridgeHost['spawn'],
       checkTool,
+      cwd: async () => '/work',
       callTool: async input => {
         ran.push(input.tool)
         return { result: 'unused', text: 'ran' } as Awaited<ReturnType<BridgeHost['callTool']>>
@@ -1387,6 +1388,7 @@ describe('a done nested call whose tool ran read-only', () => {
         return { code: 0, signal: null }
       },
       checkTool: async () => ({ decision: 'allow' as const }),
+      cwd: async () => '/work',
       callTool: async (input: { tool: string }) =>
         input.tool === 'Read'
           ? { result: 'unused', text: 'listing', isReadOnly: true as const }
@@ -1891,6 +1893,7 @@ describe('a script deadline that passes during a WebFetch call', () => {
         return { code: 0, signal: null }
       },
       checkTool: async () => ({ decision: 'allow' as const }),
+      cwd: async () => '/work',
       callTool: async () => {
         fetches += 1
         wake()
@@ -1971,6 +1974,7 @@ describe('the grace a run gives a nested call still running at its end', () => {
         return { code: 0, signal: null }
       },
       checkTool: async () => ({ decision: 'allow' as const }),
+      cwd: async () => '/work',
       callTool: async () => {
         called = true
         return { result: 'unused', text: await new Promise<string>(resolve => (answer = resolve)) }
@@ -2094,6 +2098,7 @@ describe('the question a nested call with an ask verdict raises', () => {
         return { code: 0, signal: null }
       }) as unknown as BridgeHost['spawn'],
       checkTool: verdict,
+      cwd: async () => '/work',
       ...(counted === undefined ? {} : { ask: counted }),
       callTool: async input => {
         ran.push({ ...input })
@@ -2565,5 +2570,333 @@ describe('the nodePath option, as the mod reads it', () => {
 
   test('a value that is not a string fails the load with a message naming nodePath', { options: { nodePath: 5 } }, async ($, on) => {
     await expect(spawnedCommand($, on)).rejects.toThrow('nodePath')
+  })
+})
+
+describe('a nested git -C to the directory the session runs in', () => {
+  const SESSION = '/work/repo'
+
+  type NestedCall = { tool: string; input: Record<string, unknown> }
+  type Seen = {
+    checked: NestedCall[]
+    ran: Record<string, unknown>[]
+    answers: Record<string, unknown>[]
+    reads: number
+    error: string
+    runs: CodemodeRun[]
+  }
+
+  /**
+   * Runs the nested calls one after the other through a typed host. `cwd` answers each directory read in turn, and the
+   * script ends in an error so the failure ledger is part of what comes back. `ask` stands for the engine's dialog.
+   */
+  async function run(
+    calls: NestedCall[],
+    cwd: BridgeHost['cwd'],
+    verdict: BridgeHost['checkTool'] = async () => ({ decision: 'allow' }),
+    ask?: BridgeHost['ask'],
+  ): Promise<Seen> {
+    const seen: Seen = { checked: [], ran: [], answers: [], reads: 0, error: '', runs: [] }
+    let release = (): void => {}
+    const posted = (count: number): Promise<void> =>
+      seen.answers.length >= count ? Promise.resolve() : new Promise<void>(resolve => (release = resolve))
+    const host: BridgeHost = {
+      pluginRoot: '/plugin',
+      nodeCommand: 'node',
+      spawn: (async function* () {
+        yield { stream: 'stdout' as const, text: listening }
+        for (const [index, nested] of calls.entries()) {
+          yield { stream: 'stdout' as const, text: call(index + 1, nested.tool, nested.input) }
+          await posted(index + 1)
+        }
+        yield { stream: 'stdout' as const, text: failedDone('stop') }
+        return { code: 0, signal: null }
+      }) as unknown as BridgeHost['spawn'],
+      checkTool: async input => {
+        seen.checked.push({ tool: input.tool, input: { ...(input.input as Record<string, unknown>) } })
+        return verdict(input)
+      },
+      cwd: async () => {
+        seen.reads += 1
+        return cwd()
+      },
+      callTool: async input => {
+        seen.ran.push({ ...input })
+        return { result: 'unused', text: 'ran' } as Awaited<ReturnType<BridgeHost['callTool']>>
+      },
+      ...(ask === undefined ? {} : { ask }),
+      listTools: async () => [],
+      post: async (_url, init) => {
+        seen.answers.push(JSON.parse(init.body ?? '{}') as Record<string, unknown>)
+        release()
+        return { status: 204, ok: true, headers: {}, text: '' }
+      },
+      publish: async change => {
+        seen.runs = change(seen.runs)
+      },
+      now: async () => 1_000,
+      sleep: async () => undefined,
+    }
+    const outcome = await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
+    seen.error = outcome.ok ? '' : outcome.error
+    return seen
+  }
+
+  const bash = (command: unknown, rest: Record<string, unknown> = {}): NestedCall => ({ tool: 'Bash', input: { command, ...rest } })
+  const inSession = async (): Promise<string> => SESSION
+
+  /** The command the verdict and the tool saw for one nested Bash command. */
+  async function commandSeen(command: unknown, cwd: BridgeHost['cwd'] = inSession): Promise<{ checked: unknown; ran: unknown }> {
+    const seen = await run([bash(command)], cwd)
+    return { checked: seen.checked[0]?.input.command, ran: seen.ran[0]?.command }
+  }
+
+  const REWRITTEN: [string, string][] = [
+    ['git -C /work/repo status', 'git status'],
+    ['git -C /work/repo/ log --oneline | head -3', 'git log --oneline | head -3'],
+    ["git -C '/work/repo' diff", 'git diff'],
+    ['git -C "/work/repo" diff', 'git diff'],
+    ['git -C /work/repo//   status', 'git status'],
+  ]
+  for (const [written, expected] of REWRITTEN) {
+    test(`the verdict is asked, and the tool run, on ${expected} for ${written}`, async () => {
+      expect(await commandSeen(written)).toEqual({ checked: expected, ran: expected })
+    })
+  }
+
+  const UNTOUCHED: [string, string][] = [
+    ['the parent directory', 'git -C /work status'],
+    ['a subdirectory', 'git -C /work/repo/sub status'],
+    ['a sibling that shares the prefix', 'git -C /work/repo-other status'],
+    ['nothing after the directory', 'git -C /work/repo'],
+    ['only an operator after the directory', 'git -C /work/repo | head'],
+    ['the current directory written as a dot', 'git -C . status'],
+    ['another option before the pair', 'git -c core.fsmonitor=x -C /work/repo status'],
+    ['a second pair after the first', 'git -C /work/repo -C /elsewhere status'],
+    ['a variable inside double quotes', 'git -C "/work/repo$X" status'],
+    ['a command substitution inside double quotes', 'git -C "$(pwd)" status'],
+    ['a variable unquoted', 'git -C $PWD status'],
+    ['mismatched quotes', 'git -C \'/work/repo" status'],
+    ['quotes that only cover part of the path', "git -C '/work'/repo status"],
+    ['a command that follows a cd', 'cd /tmp && git -C /work/repo status'],
+    ['a command after a semicolon', 'ls; git -C /work/repo status'],
+    ['a command with leading space', ' git -C /work/repo status'],
+    ['another program whose name starts with git', 'gitk -C /work/repo'],
+  ]
+  for (const [title, written] of UNTOUCHED) {
+    test(`${title} reaches the verdict and the tool as written`, async () => {
+      expect(await commandSeen(written)).toEqual({ checked: written, ran: written })
+    })
+  }
+
+  test('a tool other than Bash with a command key is left as written and the directory is not read', async () => {
+    const seen = await run([{ tool: 'Read', input: { command: 'git -C /work/repo status', file_path: '/a' } }], inSession)
+    expect(seen.checked[0]?.input.command).toBe('git -C /work/repo status')
+    expect(seen.ran[0]?.command).toBe('git -C /work/repo status')
+    expect(seen.reads).toBe(0)
+  })
+
+  test('a Bash command that is not a string is left as given', async () => {
+    const seen = await run([bash(42)], inSession)
+    expect(seen.checked[0]?.input.command).toBe(42)
+    expect(seen.ran[0]?.command).toBe(42)
+  })
+
+  const UNUSABLE: [string, BridgeHost['cwd']][] = [
+    ['a read that rejects', async () => Promise.reject(new Error('no session'))],
+    ['an empty directory', async () => ''],
+    ['a relative directory', async () => 'work/repo'],
+  ]
+  for (const [title, cwd] of UNUSABLE) {
+    test(`${title} leaves the command as written and the script is not failed by it`, async () => {
+      const seen = await run([bash('git -C /work/repo status')], cwd)
+      expect(seen.checked[0]?.input.command).toBe('git -C /work/repo status')
+      expect(seen.ran[0]?.command).toBe('git -C /work/repo status')
+      expect(seen.answers[0]).toEqual({ id: 1, ok: true, text: 'ran' })
+    })
+  }
+
+  test('a session in the root directory leaves a git -C to the root as written', async () => {
+    expect(await commandSeen('git -C / status', async () => '/')).toEqual({ checked: 'git -C / status', ran: 'git -C / status' })
+  })
+
+  test('the other keys of the input are passed as given beside the shorter command', async () => {
+    const extra = { timeout: 5000, description: 'Show the status' }
+    const seen = await run([bash('git -C /work/repo status', extra)], inSession)
+    expect(seen.checked).toEqual([{ tool: 'Bash', input: { command: 'git status', ...extra } }])
+    expect(seen.ran[0]).toEqual({ command: 'git status', ...extra, tool: 'Bash' })
+  })
+
+  test('an ask verdict refuses with the engine reason and the direct-call hint, and runs nothing', async () => {
+    const reason = 'Claude requested permissions to use Bash, but you haven\'t granted it yet.'
+    const seen = await run([bash('git -C /work/repo status')], inSession, async () => ({ decision: 'ask', reason }))
+    expect(seen.ran).toEqual([])
+    expect(String(seen.answers[0]?.error)).toContain(`Bash: ${reason} It did not run.`)
+  })
+
+  test('the failure ledger shows the command as the script wrote it', async () => {
+    const seen = await run([bash('git -C /work/repo status')], inSession)
+    expect(seen.error).toContain('#1 Bash {"command":"git -C /work/repo status"} — done: ran')
+  })
+
+  test('each call is decided by its own reading of the directory', async () => {
+    // The rewritten first call reads twice (before and after its verdict); the second is not rewritten and reads once.
+    const readings = ['/work/repo', '/work/repo', '/work/other']
+    const seen = await run(
+      [bash('git -C /work/repo status'), bash('git -C /work/repo status')],
+      async () => readings.shift() ?? '',
+    )
+    expect(seen.checked.map(entry => entry.input.command)).toEqual(['git status', 'git -C /work/repo status'])
+    expect(seen.ran.map(entry => entry.command)).toEqual(['git status', 'git -C /work/repo status'])
+    expect(seen.reads).toBe(3)
+  })
+
+  /** A path the shell would not read literally stays as written even when it equals the session's directory. */
+  const NOT_LITERAL: [string, string, string][] = [
+    ['a variable inside double quotes', '/work/repo$X', 'git -C "/work/repo$X" status'],
+    ['a backtick inside double quotes', '/work/re`po', 'git -C "/work/re`po" status'],
+    ['a backslash inside double quotes', '/work/a\\b', 'git -C "/work/a\\b" status'],
+    ['a newline inside double quotes', '/work/a\nb', 'git -C "/work/a\nb" status'],
+    ['a newline inside single quotes', '/work/a\nb', "git -C '/work/a\nb' status"],
+    ...[...'^*?[]{}~!#$`'].map((char): [string, string, string] => [
+      `the bare character ${char}`,
+      `/work/a${char}b`,
+      `git -C /work/a${char}b status`,
+    ]),
+  ]
+  for (const [title, directory, written] of NOT_LITERAL) {
+    test(`${title} in a path equal to the session directory is left as written`, async () => {
+      expect(await commandSeen(written, async () => directory)).toEqual({ checked: written, ran: written })
+    })
+  }
+
+  const SHAPES_UNTOUCHED: [string, string][] = [
+    ['a tab after git', 'git\t-C /work/repo status'],
+    ['a tab between the path and the rest', 'git -C /work/repo\tstatus'],
+    ['a second option glued to the capital C', 'git -C /work/repo -Cx status'],
+    ['a rest that starts with a comment', 'git -C /work/repo #status'],
+    ['a rest that starts with an ampersand', 'git -C /work/repo &status'],
+    ['a rest that starts with a backslash and a newline', 'git -C /work/repo \\\nstatus'],
+    ['an empty path', "git -C '' status"],
+  ]
+  for (const [title, written] of SHAPES_UNTOUCHED) {
+    test(`${title} reaches the verdict and the tool as written`, async () => {
+      expect(await commandSeen(written)).toEqual({ checked: written, ran: written })
+    })
+  }
+
+  const WITH_SPACE: [string, string, string][] = [
+    ['single quotes', '/work/my repo', "git -C '/work/my repo' status"],
+    ['double quotes', '/work/my repo', 'git -C "/work/my repo" status'],
+  ]
+  for (const [title, directory, written] of WITH_SPACE) {
+    test(`a session directory holding a space is rewritten in ${title}`, async () => {
+      expect(await commandSeen(written, async () => directory)).toEqual({ checked: 'git status', ran: 'git status' })
+    })
+  }
+
+  describe('when the directory moves while the verdict is pending', () => {
+    const WRITTEN = 'git -C /work/repo add .'
+    const REFUSED = 'Claude requested permissions to use Bash, but you haven\'t granted it yet.'
+    const commandOf = (check: Parameters<BridgeHost['checkTool']>[0]): unknown => (check.input as Record<string, unknown>).command
+
+    /** The first reading is the session's directory; the second answers `later`, or rejects when it is an Error. */
+    const readings =
+      (later: string | Error): BridgeHost['cwd'] => {
+        let count = 0
+        return async () => {
+          count += 1
+          if (count === 1) return SESSION
+          return later instanceof Error ? Promise.reject(later) : later
+        }
+      }
+
+    const SAME: [string, string][] = [
+      ['an unchanged directory', '/work/repo'],
+      ['the same directory with a trailing slash', '/work/repo/'],
+    ]
+    for (const [title, later] of SAME) {
+      test(`${title} keeps the shorter command, checked once and run`, async () => {
+        const seen = await run([bash(WRITTEN)], readings(later))
+        expect(seen.checked.map(entry => entry.input.command)).toEqual(['git add .'])
+        expect(seen.ran.map(entry => entry.command)).toEqual(['git add .'])
+      })
+    }
+
+    const MOVED: [string, string | Error][] = [
+      ['a directory that differs', '/work/repo/sub'],
+      ['a second reading that rejects', new Error('no session')],
+      ['an empty second reading', ''],
+    ]
+    for (const [title, later] of MOVED) {
+      test(`${title} sends the command as written back to the verdict, and runs it on that allow`, async () => {
+        const seen = await run([bash(WRITTEN)], readings(later))
+        expect(seen.checked.map(entry => entry.input.command)).toEqual(['git add .', WRITTEN])
+        expect(seen.ran.map(entry => entry.command)).toEqual([WRITTEN])
+        expect(seen.answers[0]).toEqual({ id: 1, ok: true, text: 'ran' })
+      })
+
+      test(`${title} refuses with the engine's reason and the direct-call hint when the written command is asked about`, async () => {
+        const seen = await run([bash(WRITTEN)], readings(later), async input =>
+          commandOf(input) === WRITTEN ? { decision: 'ask', reason: REFUSED } : { decision: 'allow' },
+        )
+        expect(seen.checked.map(entry => entry.input.command)).toEqual(['git add .', WRITTEN])
+        expect(seen.ran).toEqual([])
+        expect(String(seen.answers[0]?.error)).toContain(`Bash: ${REFUSED} It did not run.`)
+      })
+
+      test(`${title} refuses when the written command is denied`, async () => {
+        const seen = await run([bash(WRITTEN)], readings(later), async input =>
+          commandOf(input) === WRITTEN ? { decision: 'deny', reason: 'blocked' } : { decision: 'allow' },
+        )
+        expect(seen.ran).toEqual([])
+        expect(String(seen.answers[0]?.error)).toBe('Bash: blocked')
+      })
+    }
+
+    for (const decision of ['ask', 'deny'] as const) {
+      test(`a first ${decision} verdict reads the directory once and runs nothing`, async () => {
+        const seen = await run([bash(WRITTEN)], readings('/work/repo/sub'), async () => ({ decision, reason: 'no' }))
+        expect(seen.reads).toBe(1)
+        expect(seen.checked).toHaveLength(1)
+        expect(seen.ran).toEqual([])
+      })
+    }
+
+    test('a command that was not rewritten reads the directory once', async () => {
+      const seen = await run([bash('git -C /work/other add .')], readings('/work/repo/sub'))
+      expect(seen.reads).toBe(1)
+      expect(seen.ran.map(entry => entry.command)).toEqual(['git -C /work/other add .'])
+    })
+
+    test('a rewritten command reads the directory twice, before and after the verdict', async () => {
+      const seen = await run([bash(WRITTEN)], readings('/work/repo'))
+      expect(seen.reads).toBe(2)
+    })
+  })
+
+  test('the progress entry published for the call keeps the label of the command as the script wrote it', async () => {
+    const seen = await run([bash('git -C /work/repo status')], inSession)
+    expect(seen.checked[0]?.input.command).toBe('git status')
+    expect(seen.runs[0]?.calls.map(item => item.label)).toEqual(['git -C /work/repo status'])
+  })
+
+  test('with a dialog the question and the consent name the command that is checked and run', async () => {
+    const questions: string[] = []
+    const seen = await run(
+      [bash('git -C /work/repo status')],
+      inSession,
+      async () => ({ decision: 'ask', reason: 'not granted' }),
+      async question => {
+        questions.push(question)
+        return 'Allow'
+      },
+    )
+    expect(questions).toHaveLength(1)
+    expect(questions[0]).toContain('Bash {"command":"git status"}')
+    expect(questions[0]).not.toContain('-C')
+    expect(seen.ran).toHaveLength(1)
+    expect(seen.ran[0]?.command).toBe('git status')
+    expect(String(seen.ran[0]?.consent)).toContain('Bash {"command":"git status"}')
   })
 })

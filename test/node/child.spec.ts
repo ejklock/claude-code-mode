@@ -379,6 +379,7 @@ const makeHost = (overrides: Partial<BridgeHost>): BridgeHost => ({
     throw new Error('this test gave the host no spawn')
   },
   checkTool: async () => ({ decision: 'allow' }),
+  cwd: async () => '/work',
   callTool: async () => ({ result: 'unused', text: 'FILE-BODY' }) as Awaited<ReturnType<BridgeHost['callTool']>>,
   listTools: async () => [],
   post: async () => {

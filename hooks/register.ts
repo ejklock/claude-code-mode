@@ -94,6 +94,7 @@ export const register: Register = (on, options) => {
         nodeCommand,
         spawn: request => $.process.spawn(request),
         checkTool: input => $.tool.check(input),
+        cwd: () => $.session.cwd(),
         ...(askDialog ? { ask: (question: string, choices: readonly string[]) => $.ui.ask(question, choices) } : {}),
         callTool: input => $.tool.call(input),
         listTools: () => visibleTools(() => $.tool.list()),

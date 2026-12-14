@@ -2,7 +2,7 @@
 type: Issue
 title: pi-codemode moves from 1.7.0 to 1.10.0, whose only declared change is support for namespaces whose tools arrive while a script runs
 description: The exact pin moves to 1.10.0 in its own change, on the owner's request; the declaration diff from 1.7.0 is recorded and is additive.
-status: open
+status: closed
 timestamp: 2026-12-14T02:54:06Z
 ---
 
@@ -41,6 +41,8 @@ Out:
 
 ### Outcome
 
-The pin moved in `d003067` on the branch `feat/ek-nested-bash-verdicts`, with no source change. On 1.10.0: `npm run typecheck` exit 0; `npm test` 464 pass, 0 fail (the exact-pin check and the identifier oracle included); `claude plugin test .` 412 pass, 0 fail; `se-gates check` exit 0.
+The pin moved in `d003067`, merged into `main` in `43efb6b` (pull request 34), with no source change. On 1.10.0: `npm run typecheck` exit 0; `npm test` 464 pass, 0 fail (the exact-pin check and the identifier oracle included); `claude plugin test .` 412 pass, 0 fail; `se-gates check` exit 0.
 
-A3 is not settled. One run of `node scripts/e2e.ts` on 1.10.0 (2026-12-14) passed 61 checks and failed 2, both in the scenario `mcp arguments loaded`: "ToolSearch with the full name came before the first codemode call of the tool" and "the script called the tool by its identifier". In that run the model called `tools["mcp__fake-store__seal_record"]` without a ToolSearch first, and the call answered `sealed with sealed`; the scenario's third check, that the first call carried its argument, passed. Both failed checks judge what the model chose to write. Whether they pass on 1.7.0 was not run: a second full headless run was not spent while the account's usage window was at 82%. Whether 1.10.0 now accepts the tool's original name where 1.7.0 required the identifier is an inference from the new name comparison in its declarations, not measured.
+A3: one run of `node scripts/e2e.ts` on 1.10.0 (2026-12-14) passed 61 checks and failed 2, both in the scenario `mcp arguments loaded`: "ToolSearch with the full name came before the first codemode call of the tool" and "the script called the tool by its identifier". In that run the model wrote `tools["mcp__fake-store__seal_record"]` without a ToolSearch first, and the call answered. A probe of both runtimes on 2026-12-14 (one script per version, a tool named `mcp__fake-store__seal_record`) shows that this script behaves the same on 1.7.0 and on 1.10.0: the call by the original name in brackets runs on both, as does the call by the identifier. So the two checks failed on what the model chose to write, which the runtime version does not change, and the pin is not their cause. The scenario's dependence on the model's choice belongs to issue [0030](0030-the-headless-mcp-checks-judge-the-mod-not-the-model-choices-and-pass-twice-in-a-row.md); a full headless run on 1.7.0 was not made.
+
+One behavior is new on 1.10.0, seen in the same probe: a tool is also found by another spelling of its name (`tools.mcp__fakeStore__sealRecord` runs the tool above; on 1.7.0 it fails with "does not exist. Did you mean …").

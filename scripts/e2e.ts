@@ -186,6 +186,24 @@ const SCENARIOS: Scenario[] = [
     ],
   },
   {
+    name: 'TMPDIR the Bash tool',
+    rules: { permissions: { allow: ['Bash(printenv TMPDIR)', TOOL] } },
+    script: () =>
+      [
+        `text('VALUE: ' + TMPDIR)`,
+        `text('SHELL: ' + (await tools.Bash({ command: 'printenv TMPDIR' })).trim())`,
+      ].join('\n'),
+    checks: text => {
+      const value = /^VALUE: (.*)$/m.exec(text)?.[1]
+      const shell = /^SHELL: (.*)$/m.exec(text)?.[1]
+      return [
+        ['TMPDIR the Bash tool: the script printed both lines', value !== undefined && shell !== undefined],
+        ['TMPDIR the Bash tool: the global is not undefined', value !== undefined && value !== 'undefined'],
+        ['TMPDIR the Bash tool: the global equals what printenv prints', value !== undefined && value === shell],
+      ]
+    },
+  },
+  {
     name: 'git -C the session directory',
     rules: { permissions: { allow: ['Bash(git status:*)', TOOL] } },
     repository: true,

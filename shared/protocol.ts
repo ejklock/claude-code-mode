@@ -50,7 +50,8 @@ export const TOOL_SPECS: Record<ExposedTool, ToolSpec> = {
   },
   Bash: {
     sandboxDescription: 'Runs a shell command; resolves to its output.',
-    summary: 'Runs a shell command.',
+    summary:
+      "Runs a shell command; the global `TMPDIR` holds the Bash tool's temporary directory, or `undefined` when it could not be read: interpolate it instead of writing `$TMPDIR`.",
     resolves: 'the command output',
     args: {
       command: { type: 'string', isRequired: true },
@@ -193,12 +194,54 @@ export function mcpDeclarationOf(tool: McpTool): {
   }
 }
 
+/** The longest temporary directory path a run request may carry, in characters. */
+export const TMPDIR_MAX_CHARS = 4096
+
+// Built from strings so the source holds no raw control character: the C0 and C1 controls, DEL, and the line and
+// paragraph separators.
+const TMPDIR_CONTROLS = new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]')
+
+/** Whether `value` is a directory a script may read as `TMPDIR`: one absolute line within the length limit, no control character. */
+export function isTmpdir(value: unknown): value is string {
+  return (
+    typeof value === 'string' && value.startsWith('/') && value.length <= TMPDIR_MAX_CHARS && !TMPDIR_CONTROLS.test(value)
+  )
+}
+
+// One leading `'use strict'` or `"use strict"` directive, to be kept first so it stays a directive. It is recognised
+// only when it is the whole statement: closed by a semicolon, or alone on its line with no operator opening the next
+// line (which would continue the expression). Anything else, a trailing comment included, is not matched.
+const LEADING_STRICT_DIRECTIVE = new RegExp(
+  '^(\\s*([\'"])use strict\\2)(?:(\\s*;)|[ \\t]*$|[ \\t]*(?=\\r?\\n(?![\\s\\-+*/%.,?:=<>&|^!~\\[(`]|in\\b|instanceof\\b)))',
+)
+
+/**
+ * The script with its `TMPDIR` global defined before the code, on the line the assignment is placed so no line moves.
+ * It goes right after a leading `'use strict'` directive, which must stay the script's first statement to keep its
+ * effect, and in front of the script otherwise. The value is JSON-encoded, so it reaches the script as data; the
+ * script may declare its own `TMPDIR` over it.
+ *
+ * @param {string} code - The script as the model wrote it.
+ * @param {string | undefined} tmpdir - The Bash tool's temporary directory, or `undefined` when it is not known.
+ * @returns {string} The script to run.
+ */
+export function scriptWithTmpdir(code: string, tmpdir: string | undefined): string {
+  const assignment = `globalThis.TMPDIR = ${tmpdir === undefined ? 'undefined' : JSON.stringify(tmpdir)};`
+  const directive = LEADING_STRICT_DIRECTIVE.exec(code)
+  if (directive === null) return `${assignment}${code}`
+  const [matched, head = '', , closing] = directive
+  if (closing !== undefined) return `${matched}${assignment}${code.slice(matched.length)}`
+  return `${head};${assignment}${code.slice(head.length)}`
+}
+
 /** What the mod writes to the child's standard input. */
 export type RunRequest = {
   code: string
   timeoutMs: number
   /** Absent means none; the parser always fills it. */
   mcpTools?: McpTool[]
+  /** The Bash tool's temporary directory, when the session has let the mod read it; absent otherwise. */
+  tmpdir?: string
 }
 
 /** One JSON line the child writes to standard output. */
@@ -229,12 +272,15 @@ export function isExposedTool(name: string): name is ExposedTool {
   return (EXPOSED_TOOLS as readonly string[]).includes(name)
 }
 
-export function parseRunRequest(text: string): Required<RunRequest> | undefined {
+export function parseRunRequest(text: string): (Required<Omit<RunRequest, 'tmpdir'>> & Pick<RunRequest, 'tmpdir'>) | undefined {
   const json = parseJson(text)
   const isValid = json !== undefined && typeof json.code === 'string' && typeof json.timeoutMs === 'number'
   if (!isValid) return undefined
   const mcpTools = parseMcpTools(json.mcpTools)
-  return mcpTools === undefined ? undefined : { code: json.code as string, timeoutMs: json.timeoutMs as number, mcpTools }
+  const isTmpdirValid = json.tmpdir === undefined || isTmpdir(json.tmpdir)
+  if (mcpTools === undefined || !isTmpdirValid) return undefined
+  const request = { code: json.code as string, timeoutMs: json.timeoutMs as number, mcpTools }
+  return isTmpdir(json.tmpdir) ? { ...request, tmpdir: json.tmpdir } : request
 }
 
 /** An absent list is no tools; a list with any malformed entry is rejected whole. */

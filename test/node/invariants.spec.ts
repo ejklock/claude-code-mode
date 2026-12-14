@@ -52,7 +52,7 @@ const CODE_SNAPSHOT = [
   'Reads a file. `tools.Read(args)` takes `file_path` (absolute path), optional `offset` (first line, from 1) and `limit` (number of lines), and resolves to the file text.',
   '',
   '### `Bash`',
-  'Runs a shell command. `tools.Bash(args)` takes `command`, optional `timeout` (milliseconds), and resolves to the command output.',
+  "Runs a shell command; the global `TMPDIR` holds the Bash tool's temporary directory, or `undefined` when it could not be read: interpolate it instead of writing `$TMPDIR`. `tools.Bash(args)` takes `command`, optional `timeout` (milliseconds), and resolves to the command output.",
   '',
   '### `Write`',
   'Writes a file. `tools.Write(args)` takes `file_path` (absolute path), `content`, and resolves to a confirmation.',

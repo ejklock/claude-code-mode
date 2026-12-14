@@ -3,10 +3,10 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import { CALL_LIMIT, CallLedger, CodemodeBridge, thrownOutcome } from '../hooks/bridge.ts'
-import type { BridgeHost } from '../hooks/bridge.ts'
+import type { BridgeHost, TmpdirState } from '../hooks/bridge.ts'
 import { exposureSync } from '../hooks/expose.ts'
 import { readExposure } from '../hooks/exposure.ts'
-import { EXPOSED_DOCS, GUIDELINE, codeDescription, describeCodemode, toolDocs } from '../hooks/describe.ts'
+import { DESCRIPTION_CAP, EXPOSED_DOCS, GUIDELINE, codeDescription, describeCodemode, toolDocs } from '../hooks/describe.ts'
 import type { ToolDoc } from '../hooks/describe.ts'
 import { ANSWER_PATH, EXPOSED_TOOLS } from '../shared/protocol.ts'
 import type { CodemodeRun } from '../types/index.d.ts'
@@ -30,7 +30,13 @@ type Plan = {
   /** Every answer POST is refused by the transport. */
   postFails?: boolean
   /** What the engine's permission check answers for a tool; absent means allow. A throw makes the check itself fail. */
-  verdict?: (tool: string) => { decision: 'allow' | 'ask' | 'deny'; reason?: string; rule?: string }
+  verdict?: (tool: string, input: Record<string, unknown>) => { decision: 'allow' | 'ask' | 'deny'; reason?: string; rule?: string }
+  /** The session allows the mod's `printenv TMPDIR` read; absent, the check refuses it and the mod learns no value. */
+  readsTmpdir?: boolean
+  /** What the Bash tool answers for a command; absent, the command without a leading `echo `. */
+  bashText?: (command: string) => string
+  /** What the Bash tool answers for the mod's `printenv TMPDIR` read, whole, or a throw; absent, `bashText` answers it. */
+  printenv?: () => Record<string, unknown>
 }
 type Post = { url: string; socketPath: string | undefined; body: Record<string, unknown> }
 
@@ -56,11 +62,17 @@ function standInPosts(on: On, refused: boolean, posts: Post[], waiters: { count:
   })
 }
 
-/** Stands in for the engine's permission check: it answers `verdict`, or allow, and records what it was asked. */
-function standInCheck(on: On, verdict: Plan['verdict'], asked: StandIn['checks']): void {
+/**
+ * Stands in for the engine's permission check: it answers `verdict`, or allow, and records what it was asked. The mod's
+ * own `printenv TMPDIR` read is denied and left unrecorded unless `readsTmpdir` is set, as in a session with no allow
+ * rule for it, so a plan's calls and checks are the script's alone.
+ */
+function standInCheck(on: On, verdict: Plan['verdict'], asked: StandIn['checks'], readsTmpdir: boolean): void {
   on('tool.check', (_$, e) => {
-    asked.push({ tool: e.tool, input: { ...(e.input as Record<string, unknown>) } })
-    return verdict?.(e.tool) ?? { decision: 'allow' as const }
+    const input = { ...(e.input as Record<string, unknown>) }
+    if (input.command === 'printenv TMPDIR' && !readsTmpdir) return { decision: 'deny' as const }
+    asked.push({ tool: e.tool, input })
+    return verdict?.(e.tool, input) ?? { decision: 'allow' as const }
   })
 }
 
@@ -70,7 +82,7 @@ function standInCheck(on: On, verdict: Plan['verdict'], asked: StandIn['checks']
  */
 function standIn(on: On, plan: Plan): StandIn {
   const stand: StandIn = { checks: [], posts: [], spawned: [], toolsSeen: [], bashInputs: [] }
-  standInCheck(on, plan.verdict, stand.checks)
+  standInCheck(on, plan.verdict, stand.checks, plan.readsTmpdir === true)
   const waiters: { count: number; release: () => void }[] = []
   const arrived = (count: number): Promise<void> =>
     stand.posts.length >= count
@@ -97,7 +109,8 @@ function standIn(on: On, plan: Plan): StandIn {
   on('tool.call', { tool: 'Bash' }, (_$, e) => {
     stand.toolsSeen.push('Bash')
     stand.bashInputs.push({ ...e })
-    return { result: 'unused', text: String(e.command).replace(/^echo /, '') }
+    if (e.command === 'printenv TMPDIR' && plan.printenv !== undefined) return plan.printenv() as { result: string }
+    return { result: 'unused', text: plan.bashText?.(String(e.command)) ?? String(e.command).replace(/^echo /, '') }
   })
   return stand
 }
@@ -1005,6 +1018,27 @@ describe('the sections follow the connected tools', () => {
     expect(registered).toHaveLength(1)
     expect(registered[0]?.code).toContain('### `Read`')
     expect(registered[0]?.code).not.toMatch(/^## /m)
+  })
+})
+
+describe('the codemode description names the TMPDIR global', () => {
+  const SENTENCE =
+    'Runs a shell command; the global `TMPDIR` holds the Bash tool\'s temporary directory, or `undefined` when it could not be read: interpolate it instead of writing `$TMPDIR`.'
+
+  test('the Bash section of the `code` description opens with the sentence', () => {
+    const section = codeDescription()
+      .split('\n\n')
+      .find(part => part.startsWith('### `Bash`'))
+    expect(section).toBe(
+      `### \`Bash\`\n${SENTENCE} \`tools.Bash(args)\` takes \`command\`, optional \`timeout\` (milliseconds), and resolves to the command output.`,
+    )
+  })
+
+  test('the tool description is unchanged, within the cap, and does not name the global', () => {
+    const description = describeCodemode()
+    expect(description.length).toBe(2008)
+    expect(description.length).toBeLessThanOrEqual(DESCRIPTION_CAP)
+    expect(description).not.toContain('TMPDIR')
   })
 })
 
@@ -2911,5 +2945,364 @@ describe('a nested git -C to the directory the session runs in', () => {
     expect(seen.ran).toHaveLength(1)
     expect(seen.ran[0]?.command).toBe('git status')
     expect(String(seen.ran[0]?.consent)).toContain('Bash {"command":"git status"}')
+  })
+})
+
+describe('the temporary directory the bridge reads from the Bash tool', () => {
+  const COMMAND = 'printenv TMPDIR'
+  type ToolResult = Awaited<ReturnType<BridgeHost['callTool']>>
+  type Setup = {
+    verdict?: BridgeHost['checkTool']
+    printenv?: () => ToolResult
+    ask?: BridgeHost['ask']
+    session?: TmpdirState
+  }
+  const printed = (text: string) => (): ToolResult => ({ result: 'unused', text }) as ToolResult
+
+  /** One run through a typed host; the host keeps what it learns in `session`, as the hook does for the session. */
+  async function run(setup: Setup = {}) {
+    const seen = {
+      checked: [] as { tool: string; input: Record<string, unknown> }[],
+      ran: [] as Record<string, unknown>[],
+      asked: [] as string[],
+      requests: [] as Record<string, unknown>[],
+      session: setup.session ?? ({ kind: 'unasked' } as TmpdirState),
+      get kept(): string | undefined {
+        return this.session.kind === 'known' ? this.session.value : undefined
+      },
+      runs: [] as CodemodeRun[],
+      error: '',
+    }
+    const host: BridgeHost = {
+      pluginRoot: '/plugin',
+      nodeCommand: 'node',
+      spawn: ((request: { input?: string }) =>
+        (async function* () {
+          seen.requests.push(JSON.parse(request.input ?? '{}') as Record<string, unknown>)
+          yield { stream: 'stdout' as const, text: listening }
+          yield { stream: 'stdout' as const, text: failedDone('stop') }
+          return { code: 0, signal: null }
+        })()) as unknown as BridgeHost['spawn'],
+      checkTool: async input => {
+        seen.checked.push({ tool: input.tool, input: { ...(input.input as Record<string, unknown>) } })
+        return (setup.verdict ?? (async () => ({ decision: 'allow' as const })))(input)
+      },
+      cwd: async () => '/work',
+      callTool: async input => {
+        seen.ran.push({ ...input })
+        return (setup.printenv ?? printed('/tmp/claude-1000\n'))()
+      },
+      ...(setup.ask === undefined
+        ? {}
+        : {
+            ask: async (question: string, options: readonly string[]) => {
+              seen.asked.push(question)
+              return (setup.ask as NonNullable<BridgeHost['ask']>)(question, options)
+            },
+          }),
+      listTools: async () => [],
+      post: async () => ({ status: 204, ok: true, headers: {}, text: '' }),
+      publish: async change => {
+        seen.runs = change(seen.runs)
+      },
+      now: async () => 1_000,
+      sleep: async () => undefined,
+      tmpdir: () => seen.session,
+      keepTmpdir: answer => {
+        seen.session = answer
+      },
+    }
+    const outcome = await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
+    seen.error = outcome.ok ? '' : outcome.error
+    return seen
+  }
+
+  const NO_VALUE = { checked: 1, ran: 1 }
+
+  test('an allowed read is the value the run request carries, and the verdict saw exactly that command', async () => {
+    const seen = await run()
+    expect(seen.checked).toEqual([{ tool: 'Bash', input: { command: COMMAND } }])
+    expect(seen.ran).toEqual([{ tool: 'Bash', command: COMMAND }])
+    expect(seen.requests[0]?.tmpdir).toBe('/tmp/claude-1000')
+    expect(seen.kept).toBe('/tmp/claude-1000')
+  })
+
+  test('an ask verdict with a dialog host makes no call, opens no dialog and sends no value', async () => {
+    const seen = await run({ verdict: async () => ({ decision: 'ask', reason: 'not granted' }), ask: async () => 'Allow' })
+    expect(seen.checked).toHaveLength(1)
+    expect(seen.ran).toEqual([])
+    expect(seen.asked).toEqual([])
+    expect(seen.requests).toHaveLength(1)
+    expect('tmpdir' in (seen.requests[0] ?? {})).toBe(false)
+    expect(seen.session).toEqual({ kind: 'unasked' })
+    expect(seen.error).toBe('stop')
+  })
+
+  const REFUSED: [string, Setup][] = [
+    ['a deny verdict', { verdict: async () => ({ decision: 'deny', reason: 'blocked' }) }],
+    [
+      'a verdict that rejects',
+      {
+        verdict: async () => {
+          throw new Error('the check failed')
+        },
+      },
+    ],
+    ['a call that answers deny', { printenv: () => ({ deny: 'a hook refused it' }) as ToolResult }],
+    [
+      'a call that throws',
+      {
+        printenv: () => {
+          throw new Error('the tool is gone')
+        },
+      },
+    ],
+  ]
+  for (const [title, setup] of REFUSED) {
+    test(`${title} leaves the value out, keeps nothing and lets the script run`, async () => {
+      const seen = await run(setup)
+      expect(seen.requests).toHaveLength(1)
+      expect('tmpdir' in (seen.requests[0] ?? {})).toBe(false)
+      expect(seen.session).toEqual({ kind: 'unasked' })
+      expect(seen.error).toBe('stop')
+      expect(seen.checked.length).toBe(NO_VALUE.checked)
+    })
+  }
+
+  const OUTPUTS: [string, string | undefined][] = [
+    ['/tmp/x', '/tmp/x'],
+    ['/tmp/x\n', '/tmp/x'],
+    [`/${'a'.repeat(4095)}`, `/${'a'.repeat(4095)}`],
+    [`/${'a'.repeat(4096)}`, undefined],
+    ['', undefined],
+    ['\n', undefined],
+    ['tmp/x', undefined],
+    ['/tmp/x\n/tmp/y', undefined],
+    ['/tmp/x\n\n', undefined],
+    ['/tmp/x\r\n', undefined],
+    ['/tmp/a\rb', undefined],
+    ['/tmp/a\tb', undefined],
+    ['/tmp/a\u001bb', undefined],
+    ['/tmp/a\u007fb', undefined],
+    ['/tmp/with space', '/tmp/with space'],
+  ]
+  for (const [output, expected] of OUTPUTS) {
+    test(`the output ${JSON.stringify(output.length > 40 ? `${output.slice(0, 12)}...(${output.length} characters)` : output)} gives ${expected === undefined ? 'no value' : 'the value as is'}`, async () => {
+      const seen = await run({ printenv: printed(output) })
+      expect(seen.requests[0]?.tmpdir).toBe(expected)
+      expect(seen.kept).toBe(expected)
+    })
+  }
+
+  const ALLOWED_WITHOUT_VALUE: [string, Setup][] = [
+    ['a call that answers an error', { printenv: () => ({ result: 'unused', isError: true, text: '/tmp/x' }) as ToolResult }],
+    ['a call that errors with no output', { printenv: () => ({ result: 'unused', isError: true, text: '' }) as ToolResult }],
+    ['a done result with no output', { printenv: printed('') }],
+    ['a done result with a relative path', { printenv: printed('tmp/x\n') }],
+  ]
+  for (const [title, setup] of ALLOWED_WITHOUT_VALUE) {
+    test(`${title} is remembered as asked with no value`, async () => {
+      const seen = await run(setup)
+      expect(seen.requests).toHaveLength(1)
+      expect('tmpdir' in (seen.requests[0] ?? {})).toBe(false)
+      expect(seen.session).toEqual({ kind: 'none' })
+      expect(seen.error).toBe('stop')
+    })
+  }
+
+  test('a session that answered none makes no verdict, no call and no row, and sends no value', async () => {
+    const seen = await run({ session: { kind: 'none' } })
+    expect(seen.checked).toEqual([])
+    expect(seen.ran).toEqual([])
+    expect(seen.runs[0]?.calls).toEqual([])
+    expect('tmpdir' in (seen.requests[0] ?? {})).toBe(false)
+    expect(seen.session).toEqual({ kind: 'none' })
+  })
+
+  test('a value already kept is sent without a verdict or a call', async () => {
+    const seen = await run({ session: { kind: 'known', value: '/tmp/kept' } })
+    expect(seen.checked).toEqual([])
+    expect(seen.ran).toEqual([])
+    expect(seen.requests[0]?.tmpdir).toBe('/tmp/kept')
+  })
+
+  test('the run publishes the read as one Bash entry in its final state, and the failure ledger leaves it out', async () => {
+    const seen = await run()
+    expect(seen.runs[0]?.calls).toHaveLength(1)
+    expect(seen.runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: COMMAND, state: 'done' })
+    expect(seen.runs[0]?.calls[0]?.endedAt).toBeDefined()
+    expect(seen.error).toBe('stop')
+  })
+
+  test('a read the call refused is published as denied, and one that errored as failed', async () => {
+    const denied = await run({ printenv: () => ({ deny: 'a hook refused it' }) as ToolResult })
+    expect(denied.runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: COMMAND, state: 'denied' })
+    const errored = await run({ printenv: () => ({ result: 'unused', isError: true, text: 'boom' }) as ToolResult })
+    expect(errored.runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: COMMAND, state: 'failed' })
+  })
+
+  test('a verdict that is not allow publishes no entry', async () => {
+    const seen = await run({ verdict: async () => ({ decision: 'ask' }) })
+    expect(seen.runs[0]?.calls).toEqual([])
+  })
+})
+
+describe('the temporary directory a session learns once', () => {
+  const printenvTmpdir = (_tool: string, input: Record<string, unknown>): boolean => input.command === 'printenv TMPDIR'
+  const sentValue = (stand: StandIn, index: number): unknown => JSON.parse(stand.spawned[index]?.input ?? '{}').tmpdir
+  const askedPrintenv = (stand: StandIn): number => stand.bashInputs.filter(input => input.command === 'printenv TMPDIR').length
+
+  function standInSession(on: On): void {
+    on('tool.register', (_$, e) => ({ value: { tool: `mcp__codemode__${e.name}` } }))
+    on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  }
+
+  test('two codemode calls in one session read it once and both carry it', async ($, on) => {
+    standInSession(on)
+    const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/claude-1000\n' })
+    await startSession($)
+    await callCodemode($)
+    const checksAfterFirst = stand.checks.length
+    expect(checksAfterFirst).toBeGreaterThan(0)
+    await callCodemode($)
+    expect(askedPrintenv(stand)).toBe(1)
+    expect(stand.checks).toHaveLength(checksAfterFirst)
+    expect(sentValue(stand, 0)).toBe('/tmp/claude-1000')
+    expect(sentValue(stand, 1)).toBe('/tmp/claude-1000')
+  })
+
+  test('a first call refused and a second allowed: the second learns it', async ($, on) => {
+    standInSession(on)
+    let isAllowed = false
+    const stand = standIn(on, {
+      pieces: [listening, done('ok')],
+      readsTmpdir: true,
+      bashText: () => '/tmp/claude-1000\n',
+      verdict: (_tool, input) => (printenvTmpdir('', input) && !isAllowed ? { decision: 'deny' } : { decision: 'allow' }),
+    })
+    await startSession($)
+    await callCodemode($)
+    isAllowed = true
+    await callCodemode($)
+    expect(sentValue(stand, 0)).toBeUndefined()
+    expect(sentValue(stand, 1)).toBe('/tmp/claude-1000')
+    expect(askedPrintenv(stand)).toBe(1)
+  })
+
+  test('an allowed read that errors is not made again, draws no second row, and a new session start reads again', async ($, on) => {
+    standInSession(on)
+    const stored = standInState(on)
+    mock.clock(on, { now: 1_000 })
+    let isBroken = true
+    const stand = standIn(on, {
+      pieces: [listening, done('ok')],
+      readsTmpdir: true,
+      printenv: () => (isBroken ? { result: 'unused', isError: true, text: '' } : { result: 'unused', text: '/tmp/second\n' }),
+    })
+    await startSession($)
+    await $.tool.call({ tool: CODEMODE, code: 'first', tool_use_id: 'run-a' })
+    const checksAfterFirst = stand.checks.length
+    await $.tool.call({ tool: CODEMODE, code: 'second', tool_use_id: 'run-b' })
+    expect(askedPrintenv(stand)).toBe(1)
+    expect(stand.checks).toHaveLength(checksAfterFirst)
+    expect(sentValue(stand, 0)).toBeUndefined()
+    expect(sentValue(stand, 1)).toBeUndefined()
+    const runs = stored() as CodemodeRun[]
+    expect(runs[0]?.calls).toHaveLength(1)
+    expect(runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: 'printenv TMPDIR', state: 'failed' })
+    expect(runs[1]?.calls).toEqual([])
+    isBroken = false
+    await startSession($)
+    await callCodemode($)
+    expect(askedPrintenv(stand)).toBe(2)
+    expect(sentValue(stand, 2)).toBe('/tmp/second')
+  })
+
+  test('an allowed read with an unacceptable output is not made again', async ($, on) => {
+    standInSession(on)
+    const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '' })
+    await startSession($)
+    await callCodemode($)
+    const checksAfterFirst = stand.checks.length
+    await callCodemode($)
+    expect(askedPrintenv(stand)).toBe(1)
+    expect(stand.checks).toHaveLength(checksAfterFirst)
+    expect(sentValue(stand, 1)).toBeUndefined()
+  })
+
+  const NOT_REMEMBERED: [string, Partial<Plan>][] = [
+    ['a verdict ask', { verdict: (_tool, input) => (printenvTmpdir('', input) ? { decision: 'ask' } : { decision: 'allow' }) }],
+    ['a verdict deny', { verdict: (_tool, input) => (printenvTmpdir('', input) ? { decision: 'deny' } : { decision: 'allow' }) }],
+    [
+      'a check that rejects',
+      {
+        verdict: (_tool, input) => {
+          if (printenvTmpdir('', input)) throw new Error('the check failed')
+          return { decision: 'allow' }
+        },
+      },
+    ],
+    ['a deny result from a hook', { printenv: () => ({ deny: 'a hook refused it' }) }],
+    [
+      'a call that throws',
+      {
+        printenv: () => {
+          throw new Error('the tool is gone')
+        },
+      },
+    ],
+  ]
+  for (const [title, extra] of NOT_REMEMBERED) {
+    test(`${title} is asked again by the next call`, async ($, on) => {
+      standInSession(on)
+      const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/x\n', ...extra })
+      await startSession($)
+      await callCodemode($)
+      const checksAfterFirst = stand.checks.length
+      await callCodemode($)
+      expect(stand.checks.length).toBeGreaterThan(checksAfterFirst)
+    })
+  }
+
+  test('a new session start asks again', async ($, on) => {
+    standInSession(on)
+    let directory = '/tmp/first'
+    const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => `${directory}\n` })
+    await startSession($)
+    await callCodemode($)
+    directory = '/tmp/second'
+    await startSession($)
+    await callCodemode($)
+    expect(askedPrintenv(stand)).toBe(2)
+    expect(sentValue(stand, 0)).toBe('/tmp/first')
+    expect(sentValue(stand, 1)).toBe('/tmp/second')
+  })
+
+  test('the published progress holds one entry for the read, on the run that made it', async ($, on) => {
+    standInSession(on)
+    const stored = standInState(on)
+    mock.clock(on, { now: 1_000 })
+    standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/claude-1000\n' })
+    await startSession($)
+    await $.tool.call({ tool: CODEMODE, code: 'first', tool_use_id: 'run-a' })
+    await $.tool.call({ tool: CODEMODE, code: 'second', tool_use_id: 'run-b' })
+    const runs = stored() as CodemodeRun[]
+    expect(runs.map(run => run.id)).toEqual(['run-a', 'run-b'])
+    expect(runs[0]?.calls).toHaveLength(1)
+    expect(runs[0]?.calls[0]).toMatchObject({ tool: 'Bash', label: 'printenv TMPDIR', state: 'done' })
+    expect(runs[0]?.calls[0]?.endedAt).toBeDefined()
+    expect(runs[1]?.calls).toEqual([])
+  })
+
+  test('the failure ledger of a failed script lists its own calls and not the read', async ($, on) => {
+    standInSession(on)
+    standIn(on, {
+      pieces: [listening, echoCall(1, 'one'), { waitForPosts: 1 }, failedDone('boom')],
+      readsTmpdir: true,
+      bashText: command => (command === 'printenv TMPDIR' ? '/tmp/claude-1000\n' : command.replace(/^echo /, '')),
+    })
+    await startSession($)
+    const reply = await callCodemode($)
+    expect(reply.deny).toBe(`boom\n\n${SECTION}\n${echoLine(1, 'one')}`)
   })
 })

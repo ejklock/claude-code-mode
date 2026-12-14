@@ -14,6 +14,7 @@ import {
   mcpDeclarationOf,
   parseCallAnswer,
   parseRunRequest,
+  scriptWithTmpdir,
 } from '../shared/protocol.ts'
 import type { CallAnswer, ChildMessage, McpTool } from '../shared/protocol.ts'
 
@@ -109,7 +110,7 @@ class CodemodeChild {
     try {
       await socket.listen()
       await send({ type: 'listening', socketPath: socket.path })
-      const result = await sandbox.execute(request.code)
+      const result = await sandbox.execute(scriptWithTmpdir(request.code, request.tmpdir))
       await socket.close()
       await send(this.closing(result))
     } catch (error) {

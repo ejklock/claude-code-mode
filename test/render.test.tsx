@@ -70,7 +70,10 @@ function host(on: On): Host {
     return { value: { isSet: true as const, version: current.version + 1 } }
   })
   on('ui.render', (_$, e) => ({ type: 'Text', children: [`ENGINE-DRAWN ${e.component}`] }))
-  on('tool.check', () => ({ decision: 'allow' as const }))
+  // A session with no allow rule for the mod's own `printenv TMPDIR` read, so a run draws only the script's calls.
+  on('tool.check', (_$, e) => ({
+    decision: (e.input as { command?: unknown }).command === 'printenv TMPDIR' ? ('deny' as const) : ('allow' as const),
+  }))
   return {
     runs: () => (held.get('codemode/runs/')?.value ?? []) as CodemodeRun[],
     seed: runs => held.set('codemode/runs/', { value: runs, version: 1 }),

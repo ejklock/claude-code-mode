@@ -12,7 +12,7 @@ import type {
   ToolInfo,
 } from 'claude-code'
 
-import { ANSWER_PATH, CODEMODE_TOOL_ID, isExposedTool, parseChildMessage } from '../shared/protocol.ts'
+import { ANSWER_PATH, CODEMODE_TOOL_ID, isExposedTool, isTmpdir, parseChildMessage } from '../shared/protocol.ts'
 import type { CallAnswer, ChildMessage, McpTool, RunRequest } from '../shared/protocol.ts'
 import type { CodemodeCall, CodemodeCallState, CodemodeRun } from '../types/index.d.ts'
 
@@ -43,7 +43,17 @@ export type BridgeHost = {
   now: () => Promise<number>
   /** Resolves after `ms` milliseconds; the hooks loader gives a module no timer of its own. */
   sleep: (ms: number) => Promise<void>
+  /** What the session knows of the Bash tool's temporary directory. */
+  tmpdir?: () => TmpdirState
+  /** Keeps what a read learned for the session. With `tmpdir`, it lets the bridge read at all. */
+  keepTmpdir?: (answer: TmpdirAnswer) => void
 }
+
+/** The session's knowledge of the Bash tool's temporary directory: `known` holds the value, `none` is an allowed read that gave none. */
+export type TmpdirAnswer = { kind: 'known'; value: string } | { kind: 'none' }
+
+/** `unasked` until a read is allowed and completes, then the answer it gave. */
+export type TmpdirState = { kind: 'unasked' } | TmpdirAnswer
 
 /**
  * How long a failed run waits for the child's closing line, so a script error is not lost to a late-answer failure,
@@ -414,9 +424,10 @@ export class CodemodeBridge {
   /** `runId` is the codemode call's tool_use_id, the key its transcript row draws from. */
   async run(code: string, runId: string): Promise<CodemodeOutcome> {
     const mcpTools = await this.connectedMcpTools()
-    const request: RunRequest = { code, timeoutMs: this.timeoutMs, mcpTools }
     const tracker = new RunTracker(this.host, runId)
     await tracker.begin(code)
+    const tmpdir = await this.sessionTmpdir(tracker)
+    const request: RunRequest = { code, timeoutMs: this.timeoutMs, mcpTools, ...(tmpdir === undefined ? {} : { tmpdir }) }
     const state = newRunState(tracker, new Set(mcpTools.map(tool => tool.name)))
     const exit = await this.readChild(JSON.stringify(request), state)
     await this.awaitAnswers(state)
@@ -436,6 +447,53 @@ export class CodemodeBridge {
       return
     }
     await Promise.race([settled, this.host.sleep(CLOSING_GRACE_MS).catch(() => undefined)])
+  }
+
+  /**
+   * The Bash tool's temporary directory for this run's script. The session reads it by running `printenv TMPDIR`
+   * through the Bash tool, and only when the engine's verdict on that command is `allow`: no dialog is opened and no
+   * other route is taken. A read the tool answered, with or without a value, settles the session's answer and is not
+   * made again; a verdict that is not `allow`, a refusal by a hook or a failure to ask or call leaves the session
+   * unasked. Nothing here fails the run.
+   *
+   * @param {RunTracker} tracker - Draws the read in the run's progress when it is made.
+   * @returns {Promise<string | undefined>} The kept or newly learned directory, or `undefined`.
+   */
+  private async sessionTmpdir(tracker: RunTracker): Promise<string | undefined> {
+    const { tmpdir, keepTmpdir } = this.host
+    if (tmpdir === undefined || keepTmpdir === undefined) return undefined
+    try {
+      const state = tmpdir()
+      if (state.kind !== 'unasked') return state.kind === 'known' ? state.value : undefined
+      const answer = await this.readTmpdir(tracker)
+      if (answer === undefined) return undefined
+      keepTmpdir(answer)
+      return answer.kind === 'known' ? answer.value : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** The answer of an allowed read the tool completed, or `undefined` when the read was not allowed or did not complete. */
+  private async readTmpdir(tracker: RunTracker): Promise<TmpdirAnswer | undefined> {
+    const verdict = await this.host.checkTool({ tool: 'Bash', input: { command: TMPDIR_COMMAND } })
+    if (verdict.decision !== 'allow') return undefined
+    // The child's own calls start at 1, so this call never shares an id with one of the script's.
+    const read: CallMessage = { type: 'call', id: 0, tool: 'Bash', input: { command: TMPDIR_COMMAND } }
+    await tracker.startCall(read)
+    const settled = await this.callTmpdirRead(read)
+    await tracker.settleCall(read.id, settled)
+    if (settled.state === 'denied' || settled.unknown === true) return undefined
+    const value = settled.answer.ok ? tmpdirFrom(settled.answer.text) : undefined
+    return value === undefined ? { kind: 'none' } : { kind: 'known', value }
+  }
+
+  private async callTmpdirRead(read: CallMessage): Promise<Settled> {
+    try {
+      return settledResult(read, await this.host.callTool({ tool: 'Bash', command: TMPDIR_COMMAND } as ToolCallArgs))
+    } catch (error) {
+      return thrownOutcome(read.id, read.tool, error)
+    }
   }
 
   /** A list that cannot be read leaves the script with the built-ins; the model is told nothing new. */
@@ -657,11 +715,6 @@ export class CodemodeBridge {
       state: 'denied',
       reason,
     })
-    const failed = (reason: string): Settled => ({
-      answer: { id: call.id, ok: false, error: reason },
-      state: 'failed',
-      reason,
-    })
     if (!isExposedTool(call.tool) && !mcpNames.has(call.tool)) return refused(`tool ${call.tool} is not available to codemode scripts`)
     const filtered = Object.fromEntries(
       Object.entries(call.input).filter(([key]) => !RESERVED_KEYS.includes(key)),
@@ -670,11 +723,7 @@ export class CodemodeBridge {
     if (!permit.ok) return refused(permit.reason)
     try {
       // The tool's own schema validates the arguments; the script chose them.
-      const result = await this.host.callTool({ ...input, ...permit.consent, tool: call.tool } as ToolCallArgs)
-      if (result.deny !== undefined) return refused(result.deny)
-      if (result.isError === true) return failed(result.text ?? `${call.tool} failed`)
-      const answer = { id: call.id, ok: true as const, text: result.text ?? '' }
-      return result.isReadOnly === true ? { answer, state: 'done', readOnly: true } : { answer, state: 'done' }
+      return settledResult(call, await this.host.callTool({ ...input, ...permit.consent, tool: call.tool } as ToolCallArgs))
     } catch (error) {
       return thrownOutcome(call.id, call.tool, error)
     }
@@ -705,6 +754,26 @@ function withLedger(text: string, ledger: CallLedger): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** How a nested call ended, from what the tool answered: a hook's refusal is denied, an error result is failed. */
+function settledResult(call: Pick<CallMessage, 'id' | 'tool'>, result: ToolCallResult): Settled {
+  if (result.deny !== undefined) return { answer: { id: call.id, ok: false, error: result.deny }, state: 'denied', reason: result.deny }
+  if (result.isError === true) {
+    const reason = result.text ?? `${call.tool} failed`
+    return { answer: { id: call.id, ok: false, error: reason }, state: 'failed', reason }
+  }
+  const answer = { id: call.id, ok: true as const, text: result.text ?? '' }
+  return result.isReadOnly === true ? { answer, state: 'done', readOnly: true } : { answer, state: 'done' }
+}
+
+/** The command that prints the Bash tool's temporary directory, which the mod's environment does not hold. */
+const TMPDIR_COMMAND = 'printenv TMPDIR'
+
+/** The directory `printenv` printed: one trailing newline dropped, then one acceptable line; anything else is no value. */
+function tmpdirFrom(output: string): string | undefined {
+  const value = output.endsWith('\n') ? output.slice(0, -1) : output
+  return isTmpdir(value) ? value : undefined
 }
 
 export function thrownOutcome(id: number, tool: string, error: unknown): Settled {

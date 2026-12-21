@@ -10,6 +10,7 @@
 * [0016 — The codemode tool declares the four MCP tool hints once the mods API takes them, and a check tells the day it does](0016-the-codemode-tool-declares-the-four-mcp-tool-hints-once-the-mods-api-takes-them-and-a-check-tells-the-day-it-does.md) - open
 * [0033 — The guideline steers inline Python and Node data scripts into JavaScript codemode, measured after 30 days](0033-the-guideline-steers-inline-python-and-node-data-scripts-into-javascript-codemode-measured-after-30-days.md) - open
 * [0038 — The codemode child refuses a node older than 22.19 with a clear line and a nodePath option picks the node](0038-the-codemode-child-refuses-a-node-older-than-22-19-with-a-clear-line-and-a-nodepath-option-picks-the-node.md) - open
+* [0043 — A script that escapes the QuickJS VM lands in a confined process with no network and no access to the owner's files](0043-a-script-that-escapes-the-quickjs-vm-lands-in-a-confined-process-with-no-network-and-no-access-to-the-owner-s-files.md) - open
 
 ## Closed
 

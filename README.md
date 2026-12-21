@@ -236,6 +236,8 @@ node scripts/e2e.ts 'mcp late tool'  # one scenario alone, by its name
 node scripts/tasks-check.ts # whether the session declares the MCP tasks extension; run after a Claude Code upgrade (spends model tokens)
 sh scripts/install-check.sh # runs install.sh for real into a throwaway config (slow)
 node scripts/partial.ts --runs 3  # duplicated writes after a failed script, headless (spends model tokens)
+bash scripts/tlc.sh         # TLC checks the child's lifecycle view against its properties (needs Java; downloads a pinned tla2tools.jar)
+bash scripts/tlc.sh --mutants  # each forbidden transition added to the view must fail the property it breaks
 ```
 
 `npm test` and the end-to-end run open a Unix socket, so run them outside a sandbox that blocks socket `listen()`.

@@ -27,3 +27,23 @@ jobs:
       - run: cargo test --locked --manifest-path shim/Cargo.toml
       - run: npx -y @anthropic-ai/claude-code@2.1.291 plugin validate .
       - run: npx -y @anthropic-ai/claude-code@2.1.291 plugin test .
+
+  tla:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install living-docs 0.40.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/living-docs"
+          cd "$RUNNER_TEMP/living-docs"
+          curl -fsSL -o living-docs https://github.com/ejklock/living-docs-skill/releases/download/v0.40.0/living-docs-x86_64-unknown-linux-gnu
+          echo "0cfb86c7af7b123ed79452233eea0a43a06ee31ddd8e5c630c1a86d0083bb6c9  living-docs" | sha256sum -c -
+          chmod +x living-docs
+          ./living-docs --version
+          echo "$RUNNER_TEMP/living-docs" >> "$GITHUB_PATH"
+      - run: bash scripts/tlc.sh
+      - run: bash scripts/tlc.sh --mutants

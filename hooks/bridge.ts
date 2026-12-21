@@ -417,11 +417,37 @@ function isUnambiguous(toolName: string): boolean {
 type CallMessage = Extract<ChildMessage, { type: 'call' }>
 type DoneMessage = Extract<ChildMessage, { type: 'done' }>
 
+/** What the check of the announced socket found: the path answers are posted to, or the line that refuses the run. */
+type SocketCheck = { kind: 'accepted'; path: string } | { kind: 'refused'; line: string }
+
+/** How long the reads that check a confined child's socket may take before the run is refused, in milliseconds. */
+const SOCKET_CHECK_MS = 10_000
+
+/** The most bytes a Unix socket path holds: Linux's `sun_path` has 108, and one of them is the closing NUL. */
+const SOCKET_PATH_BYTE_LIMIT = 107
+
+/**
+ * Whether the bridge can answer where the announced socket lands: only on a run directory's socket whose path, counted
+ * in UTF-8 bytes, fits a Unix socket path.
+ *
+ * @param {string | undefined} landed - Where the announced path lands, if anywhere.
+ * @param {string} temporaryDirectory - Where the launcher's temporary directory lands.
+ * @returns {{ path: string } | { fault: string }} The path to post to, or why it cannot be.
+ */
+function judgeLanding(landed: string | undefined, temporaryDirectory: string): { path: string } | { fault: string } {
+  if (landed === undefined || !isRunSocketPath(landed, temporaryDirectory)) {
+    return { fault: 'it is not the socket of a run directory the launcher made there' }
+  }
+  const bytes = new TextEncoder().encode(landed).length
+  if (bytes <= SOCKET_PATH_BYTE_LIMIT) return { path: landed }
+  return { fault: `its real path takes ${bytes} bytes, over the ${SOCKET_PATH_BYTE_LIMIT} a Unix socket path can hold` }
+}
+
 type RunState = {
   /** The secret this run's child was given; every answer posted carries it. */
   token: string
-  /** Settles once the child's `listening` line was checked, to the socket the answers go to, or `undefined` when it was refused. */
-  socket: Promise<string | undefined> | undefined
+  /** Started at the child's `listening` line; a nested call waits for it, and only such a call acts on a refusal. */
+  socket: Promise<SocketCheck> | undefined
   closing: DoneMessage | undefined
   /** The child's output stream finished; a closing line may or may not have come. */
   childEnded: boolean
@@ -492,6 +518,28 @@ function recordProblem(state: RunState, problem: string): void {
 
 const STDERR_TAIL_CHARS = 2000
 const BAD_LINE_CHARS = 200
+
+/**
+ * The text without the run's token. The token is cut out where a text enters the bridge, before anything shortens it:
+ * a cut through the token would leave a part of it that no later replacement matches.
+ */
+function withoutToken(text: string, token: string): string {
+  return text.replaceAll(token, '[token]')
+}
+
+/** The refusal of a confined child's socket, naming the path it announced, the directory it had to be under and why. */
+function refusedSocket(socketPath: string, where: string, reason: string): SocketCheck {
+  const named = JSON.stringify(socketPath.slice(0, BAD_LINE_CHARS))
+  const line = `codemode refused the script: the child announced the socket ${named}, but the bridge answers only on a run directory's socket under ${where}: ${reason}`
+  return { kind: 'refused', line }
+}
+
+/** How a refusal names the temporary directory: the value of `TMPDIR`, or what it gave when `/tmp` stands in. */
+function temporaryDirectoryName({ written, fallback }: TemporaryDirectory): string {
+  if (fallback === undefined) return `TMPDIR (${JSON.stringify(written)})`
+  if (fallback.value === undefined) return `TMPDIR unset, so ${written}`
+  return `TMPDIR (${JSON.stringify(fallback.value)}) is not an absolute path, so ${written}`
+}
 
 /** Keys the engine reserves on a call; a script must never set them. */
 const RESERVED_KEYS = ['tool', 'tool_use_id', 'consent', 'agentId']
@@ -582,11 +630,11 @@ export class CodemodeBridge {
   /**
    * A script that ended well has all its calls answered; one that left a dialog open gave it the grace in `askUser`.
    * One that failed (a deadline included) may leave a call still running in the session; it is waited for only the
-   * grace, then the ledger lists it as unknown.
+   * grace, then the ledger lists it as unknown. A call still waiting for the socket check is settled within
+   * {@link SOCKET_CHECK_MS} of the child's `listening` line, so neither wait is left to a host read that never answers.
    */
   private async awaitAnswers(state: RunState): Promise<void> {
-    // The socket check is waited for too: a run with no nested call is refused for its socket as well.
-    const settled = Promise.allSettled([state.socket, ...state.answers])
+    const settled = Promise.allSettled(state.answers)
     if (state.closing?.ok === true && state.problem === undefined) {
       await settled
       return
@@ -670,6 +718,7 @@ export class CodemodeBridge {
           return this.describeExit(next.value.code, next.value.signal)
         }
         this.takeChunk(next.value, lines, state)
+        if (await this.isCallRefused(state)) break
       }
       // Not awaited: a return() waits behind a read still pending on the child.
       stream.return({ code: null, signal: null }).catch(() => undefined)
@@ -680,6 +729,17 @@ export class CodemodeBridge {
       recordProblem(state, `the codemode child could not run: ${errorMessage(error)}`)
       return 'did not start'
     }
+  }
+
+  /**
+   * Whether a nested call was refused for the socket. While a call waits for the check, this waits with it, so no read
+   * is left pending on the child and a refusal can end it at once. The wait ends with the check's own bound.
+   *
+   * @param {RunState} state - The run being read.
+   * @returns {Promise<boolean>} `false` at once while the run has made no call.
+   */
+  private async isCallRefused(state: RunState): Promise<boolean> {
+    return state.answers.length > 0 && (await state.socket)?.kind === 'refused'
   }
 
   /**
@@ -710,8 +770,9 @@ export class CodemodeBridge {
   }
 
   private takeChunk(chunk: ProcessSpawnChunk, lines: LineSplitter, state: RunState): void {
-    if (chunk.stream === 'stderr') state.stderr = (state.stderr + chunk.text).slice(-STDERR_TAIL_CHARS)
-    else for (const line of lines.push(chunk.text)) this.handleLine(line, state)
+    // The stderr tail is searched whole, so a token split between two pieces is found once the second arrives.
+    if (chunk.stream === 'stderr') state.stderr = withoutToken(state.stderr + chunk.text, state.token).slice(-STDERR_TAIL_CHARS)
+    else for (const line of lines.push(chunk.text)) this.handleLine(withoutToken(line, state.token), state)
   }
 
   private describeExit(code: number | null, signal: string | null): string {
@@ -730,7 +791,7 @@ export class CodemodeBridge {
 
   private handleMessage(message: ChildMessage, state: RunState): void {
     if (message.type === 'listening') {
-      state.socket = this.acceptSocket(message.socketPath, state)
+      state.socket = this.checkSocket(message.socketPath, state.confined)
     } else if (message.type === 'done') {
       state.closing = message
       state.close()
@@ -743,41 +804,49 @@ export class CodemodeBridge {
 
   /**
    * The socket the answers go to. A confined child may announce only a path that lands on the socket of a run
-   * directory under the temporary directory, both resolved: anything else, such as a link to a socket of another
-   * service, ends the run with an error that names the path and `TMPDIR`, so the unconfined bridge never connects
-   * there. The answers go where the path landed when it was checked. Another run's socket passes this check, and its
-   * child refuses answers that lack its token. An unconfined run keeps the path it was given.
+   * directory under the temporary directory, both resolved, and that fits a Unix socket path: anything else, such as a
+   * link to a socket of another service, is refused with a line that names the path and `TMPDIR`, so the unconfined
+   * bridge never connects there. The answers go where the path landed when it was checked. Another run's socket passes
+   * this check, and its child refuses answers that lack its token. An unconfined run keeps the path it was given.
+   * Nothing is recorded here: a run that asks for no tool never needs the socket, which its child removes as it ends.
+   * The host's reads have {@link SOCKET_CHECK_MS}: past that, or when the host cannot wait, the socket is refused.
    *
    * @param {string} socketPath - The path from the child's `listening` line.
-   * @param {RunState} state - The run, which takes the problem when the path is refused.
-   * @returns {Promise<string | undefined>} The path to post to, or `undefined` once the run was refused.
+   * @param {boolean} confined - Whether the launcher started the child.
+   * @returns {Promise<SocketCheck>} The path to post to, or the line that refuses the run.
    */
-  private async acceptSocket(socketPath: string, state: RunState): Promise<string | undefined> {
+  private async checkSocket(socketPath: string, confined: boolean): Promise<SocketCheck> {
     const { launcher } = this.host
-    if (!state.confined || launcher === undefined) return socketPath
-    let temporary = 'TMPDIR'
-    let refusal: string
-    try {
-      const { written, real } = await launcher.temporaryDirectory()
-      temporary = `TMPDIR ${JSON.stringify(written)}`
-      if (real === undefined) {
-        refusal = 'that directory could not be resolved'
-      } else {
-        const landed = await launcher.realPath(socketPath)
-        if (landed !== undefined && isRunSocketPath(landed, real)) return landed
-        refusal = 'it is not the socket of a run directory the launcher made there'
-      }
-    } catch (error) {
-      refusal = `it could not be checked: ${errorMessage(error)}`
-    }
-    const named = JSON.stringify(socketPath.slice(0, BAD_LINE_CHARS))
-    recordProblem(state, `codemode refused the script: the child announced the socket ${named}, which the bridge will not answer on under ${temporary}: ${refusal}`)
-    return undefined
+    if (!confined || launcher === undefined) return { kind: 'accepted', path: socketPath }
+    const expired = (): SocketCheck => refusedSocket(socketPath, 'TMPDIR', `it could not be checked within ${SOCKET_CHECK_MS / 1000} seconds`)
+    return Promise.race([this.readSocket(socketPath, launcher), this.host.sleep(SOCKET_CHECK_MS).then(expired, expired)])
   }
 
-  private async serve(call: CallMessage, socket: Promise<string | undefined>, state: RunState): Promise<void> {
-    const socketPath = await socket
-    if (socketPath === undefined) return
+  /** What the host's reads say of the socket a confined child announced; a read that fails refuses it. */
+  private async readSocket(socketPath: string, launcher: NonNullable<BridgeHost['launcher']>): Promise<SocketCheck> {
+    let temporary: TemporaryDirectory
+    try {
+      temporary = await launcher.temporaryDirectory()
+    } catch (error) {
+      return refusedSocket(socketPath, 'TMPDIR', `the bridge could not read TMPDIR: ${errorMessage(error)}`)
+    }
+    const where = temporaryDirectoryName(temporary)
+    const { real } = temporary
+    if (real === undefined) return refusedSocket(socketPath, where, 'that directory could not be resolved')
+    try {
+      const landing = judgeLanding(await launcher.realPath(socketPath), real)
+      return 'path' in landing ? { kind: 'accepted', path: landing.path } : refusedSocket(socketPath, where, landing.fault)
+    } catch (error) {
+      return refusedSocket(socketPath, where, `it could not be checked: ${errorMessage(error)}`)
+    }
+  }
+
+  private async serve(call: CallMessage, socket: Promise<SocketCheck>, state: RunState): Promise<void> {
+    const checked = await socket
+    if (checked.kind === 'refused') {
+      recordProblem(state, checked.line)
+      return
+    }
     state.ledger.begin(call)
     await state.tracker.startCall(call)
     const settled = await this.execute(call, state)
@@ -785,11 +854,10 @@ export class CodemodeBridge {
     await state.tracker.settleCall(call.id, settled)
     try {
       const body: CallAnswer = { ...settled.answer, token: state.token }
-      await this.host.post(`http://bridge${ANSWER_PATH}`, { method: 'POST', body: JSON.stringify(body), socketPath })
+      await this.host.post(`http://bridge${ANSWER_PATH}`, { method: 'POST', body: JSON.stringify(body), socketPath: checked.path })
     } catch (error) {
       // The child may be ending on a script error: the read goes on for its closing line, but only for the grace.
-      // The reason may quote the request, which holds the run's token, so the token is cut out of it.
-      state.problem ??= `the answer to a nested call could not reach the child: ${errorMessage(error).replaceAll(state.token, '[token]')}`
+      state.problem ??= `the answer to a nested call could not reach the child: ${errorMessage(error)}`
       void this.host.sleep(CLOSING_GRACE_MS).then(state.abort, state.abort)
     }
   }
@@ -986,7 +1054,9 @@ export class CodemodeBridge {
 
   private outcome(state: RunState, exit: string): CodemodeOutcome {
     if (state.problem === undefined && state.closing?.ok === true) return { ok: true, output: state.closing.output }
-    return { ok: false, error: withLedger(this.failure(state, exit), state.ledger) }
+    // A reason from the engine, such as a spawn or a post that failed, may quote the run request, which holds the token.
+    const error = withoutToken(withLedger(this.failure(state, exit), state.ledger), state.token)
+    return { ok: false, error }
   }
 
   private failure(state: RunState, exit: string): string {

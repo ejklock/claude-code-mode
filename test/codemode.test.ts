@@ -1,6 +1,6 @@
 import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
-import type { Engine } from 'claude-code/testing'
+import type { Engine, MockClock } from 'claude-code/testing'
 
 import { CALL_LIMIT, CLOSING_GRACE_MS, CallLedger, CodemodeBridge, LineSplitter, thrownOutcome } from '../hooks/bridge.ts'
 import type { BridgeHost, TmpdirState } from '../hooks/bridge.ts'
@@ -23,8 +23,10 @@ const call = (id: number, tool: string, input: Record<string, unknown>): string 
 const done = (output: string): string => line({ type: 'done', ok: true, output })
 
 type WaitForPosts = { waitForPosts: number }
+/** Something the test does once the child's stream has reached this point. */
+type Step = { run: () => void }
 type Plan = {
-  pieces: (string | WaitForPosts)[]
+  pieces: (string | WaitForPosts | Step)[]
   exit?: number
   stderr?: string
   /** The Read tool answers only once this many answers were POSTed. */
@@ -45,8 +47,10 @@ type Plan = {
   executables?: readonly string[]
   /** The host's environment variables, by name. */
   hostEnv?: Record<string, string>
-  /** Where `$.fs.stat` says a path lands; absent, the path itself. */
-  realPath?: (path: string) => string | undefined
+  /** The variable whose read never answers. */
+  unansweredVariable?: string
+  /** Where `$.fs.stat` says a path lands, at once or later; absent, the path itself. */
+  realPath?: (path: string) => string | undefined | Promise<string | undefined>
   /** `mktemp` exits with a failure. */
   mktempFails?: boolean
   /** The reason `$.fs.write` is refused with. */
@@ -73,6 +77,8 @@ type StandIn = {
   written: Record<string, string>
   /** Every command the mod ran on the host, by argument vector. */
   commands: (readonly string[])[]
+  /** How many children's streams were closed, whether they ran out or the mod left them. */
+  childrenClosed: number
 }
 
 const PLUGIN_VERSION = '0.15.0'
@@ -95,7 +101,7 @@ function standInHost(on: On, plan: Plan, written: Record<string, string>, comman
     if (command === 'mktemp') return plan.mktempFails === true ? processResult('', 1) : processResult(`${SAVED_DIRECTORY}\n`)
     return processResult('', 127)
   })
-  on('env.get', (_$, e) => ({ value: plan.hostEnv?.[e.name] }))
+  standInEnv(on, plan)
   on('fs.read', (_$, e) => {
     if (e.path.endsWith('/.claude-plugin/plugin.json')) return { value: JSON.stringify({ version: PLUGIN_VERSION }) }
     return { deny: `no stand-in file ${e.path}` }
@@ -105,9 +111,20 @@ function standInHost(on: On, plan: Plan, written: Record<string, string>, comman
     written[e.path] = e.text
     return { value: undefined }
   })
-  on('fs.stat', (_$, e) => ({
-    value: { kind: 'other' as const, size: 0, mtimeMs: 0, isLink: false, realPath: plan.realPath?.(e.path) ?? e.path },
-  }))
+  standInStat(on, plan.realPath)
+}
+
+/** Stands in for `$.env.get`: the plan's variables, with no answer at all for the one it leaves unanswered. */
+function standInEnv(on: On, plan: Plan): void {
+  on('env.get', (_$, e) => (e.name === plan.unansweredVariable ? new Promise<never>(() => {}) : { value: plan.hostEnv?.[e.name] }))
+}
+
+/** Stands in for `$.fs.stat`: a path lands where `landing` says, or on itself when there is none. */
+function standInStat(on: On, landing: Plan['realPath']): void {
+  on('fs.stat', async (_$, e) => {
+    const realPath = landing === undefined ? e.path : await landing(e.path)
+    return { value: { kind: 'other' as const, size: 0, mtimeMs: 0, isLink: false, ...(realPath === undefined ? {} : { realPath }) } }
+  })
 }
 
 /** Stands in for the socket the answers are POSTed to: it records each answer and wakes whoever waits for that many. */
@@ -139,12 +156,31 @@ function standInCheck(on: On, verdict: Plan['verdict'], asked: StandIn['checks']
   })
 }
 
+/** Stands in for the child's process: it prints the plan's pieces in order, waiting and running steps where told. */
+function standInChild(on: On, plan: Plan, stand: StandIn, arrived: (count: number) => Promise<void>): void {
+  on('process.spawn', async function* (_$, e) {
+    stand.spawned.push({ argv: e.argv, input: e.input })
+    if (stand.spawned.length <= (plan.spawnFailures ?? 0)) throw new Error(`spawn ${e.argv[0]} ENOENT`)
+    try {
+      for (const piece of plan.pieces) {
+        if (typeof piece === 'string') yield { stream: 'stdout' as const, text: piece }
+        else if ('run' in piece) piece.run()
+        else await arrived(piece.waitForPosts)
+      }
+      if (plan.stderr !== undefined) yield { stream: 'stderr' as const, text: plan.stderr }
+      return { value: { code: plan.exit ?? 0, signal: null } }
+    } finally {
+      stand.childrenClosed += 1
+    }
+  })
+}
+
 /**
  * Stands in for the child (a kit hook beneath the mod, since the kit runs no
  * process) and for the engine's tools; it tests the mod's logic alone.
  */
 function standIn(on: On, plan: Plan): StandIn {
-  const stand: StandIn = { checks: [], posts: [], spawned: [], toolsSeen: [], bashInputs: [], written: {}, commands: [] }
+  const stand: StandIn = { checks: [], posts: [], spawned: [], toolsSeen: [], bashInputs: [], written: {}, commands: [], childrenClosed: 0 }
   standInHost(on, plan, stand.written, stand.commands)
   standInCheck(on, plan.verdict, stand.checks, plan.readsTmpdir === true)
   const waiters: { count: number; release: () => void }[] = []
@@ -154,17 +190,7 @@ function standIn(on: On, plan: Plan): StandIn {
       : new Promise(release => waiters.push({ count, release }))
 
   standInPosts(on, plan.postFails === true, stand.posts, waiters)
-
-  on('process.spawn', async function* (_$, e) {
-    stand.spawned.push({ argv: e.argv, input: e.input })
-    if (stand.spawned.length <= (plan.spawnFailures ?? 0)) throw new Error(`spawn ${e.argv[0]} ENOENT`)
-    for (const piece of plan.pieces) {
-      if (typeof piece === 'string') yield { stream: 'stdout' as const, text: piece }
-      else await arrived(piece.waitForPosts)
-    }
-    if (plan.stderr !== undefined) yield { stream: 'stderr' as const, text: plan.stderr }
-    return { value: { code: plan.exit ?? 0, signal: null } }
-  })
+  standInChild(on, plan, stand, arrived)
 
   on('tool.call', { tool: 'Read' }, async () => {
     if (plan.readWaitsForPosts !== undefined) await arrived(plan.readWaitsForPosts)
@@ -3803,6 +3829,12 @@ type ConfinedPlan = {
   temporaryDirectory?: string
   /** Where `$.fs.stat` says a path lands; absent, the path itself. */
   realPath?: (path: string) => string | undefined
+  /** Reading `TMPDIR` fails with this reason. */
+  temporaryDirectoryUnreadable?: string
+  /** The spawn fails to start with a reason that quotes the run request. */
+  spawnQuotesInput?: boolean
+  /** What the child prints after its pieces, made from the run's token. */
+  childPrints?: (token: string) => { stream: 'stdout' | 'stderr'; text: string }
   /** The spawn itself fails to start with this code, as when the launcher file is gone or may not be run. */
   spawnFails?: 'ENOENT' | 'EACCES'
   /** The child's stream fails after its first piece. */
@@ -3833,6 +3865,25 @@ async function runConfined(plan: ConfinedPlan): Promise<ConfinedResult> {
   return (await confinedSession(plan)).run()
 }
 
+/** A stand-in host's sleep: a wait of 10 seconds or more never passes, as no test lives that long; a shorter one is over at once. */
+const onlyShortWaitsPass = (ms: number): Promise<void> => (ms < 10_000 ? Promise.resolve() : new Promise(() => {}))
+
+/** The child of a stand-in host: it records each request, then fails or prints as the plan says. */
+function planSpawn(plan: ConfinedPlan, pieces: readonly string[], spawned: ConfinedResult['spawned']): BridgeHost['spawn'] {
+  return (async function* (request: { argv: readonly string[]; input?: string }) {
+    spawned.push({ argv: request.argv, input: request.input })
+    if (plan.spawnFails !== undefined) throw new Error(`spawn ${request.argv[0]} ${plan.spawnFails}`)
+    if (plan.spawnQuotesInput === true) throw new Error(`spawn refused the request ${request.input}`)
+    for (const piece of pieces) {
+      yield { stream: 'stdout' as const, text: piece }
+      if (plan.streamFails === true) throw new Error('the pipe broke')
+    }
+    if (plan.stderr !== undefined) yield { stream: 'stderr' as const, text: plan.stderr }
+    if (plan.childPrints !== undefined) yield plan.childPrints(tokenOf(request.input))
+    return { code: plan.exit ?? 0, signal: null }
+  }) as unknown as BridgeHost['spawn']
+}
+
 /** A host that keeps its launcher lookup between runs, as a session does; each `run` is one script. */
 async function confinedSession(plan: ConfinedPlan): Promise<{ run: () => Promise<ConfinedResult> }> {
   const cache = plan.cache ?? new LauncherCache()
@@ -3848,16 +3899,7 @@ async function confinedSession(plan: ConfinedPlan): Promise<{ run: () => Promise
   const host: BridgeHost = {
     pluginRoot,
     nodeCommand: plan.nodeCommand ?? 'node',
-    spawn: (async function* (request: { argv: readonly string[]; input?: string }) {
-      spawned.push({ argv: request.argv, input: request.input })
-      if (plan.spawnFails !== undefined) throw new Error(`spawn ${request.argv[0]} ${plan.spawnFails}`)
-      for (const piece of pieces) {
-        yield { stream: 'stdout' as const, text: piece }
-        if (plan.streamFails === true) throw new Error('the pipe broke')
-      }
-      if (plan.stderr !== undefined) yield { stream: 'stderr' as const, text: plan.stderr }
-      return { code: plan.exit ?? 0, signal: null }
-    }) as unknown as BridgeHost['spawn'],
+    spawn: planSpawn(plan, pieces, spawned),
     checkTool: async () => ({ decision: 'allow' as const }),
     cwd: async () => '/work',
     callTool: async () => ({ result: 'unused', text: '' }) as Awaited<ReturnType<BridgeHost['callTool']>>,
@@ -3872,7 +3914,7 @@ async function confinedSession(plan: ConfinedPlan): Promise<{ run: () => Promise
       published.push(JSON.stringify(runs))
     },
     now: async () => 1_000,
-    sleep: async () => undefined,
+    sleep: onlyShortWaitsPass,
     ...(plan.confined === false ? {} : { launcher: planLauncher(plan, { cache, pluginRoot, probed, resolved, counts }) }),
     ...(plan.save === undefined ? {} : { saveOutput: plan.save }),
   }
@@ -3914,7 +3956,14 @@ function planLauncher(
         },
       }),
     forget: () => cache.forgetLauncher(),
-    temporaryDirectory: () => cache.temporaryDirectory({ read: async () => plan.temporaryDirectory, realPath }),
+    temporaryDirectory: () =>
+      cache.temporaryDirectory({
+        read: async () => {
+          if (plan.temporaryDirectoryUnreadable !== undefined) throw new Error(plan.temporaryDirectoryUnreadable)
+          return plan.temporaryDirectory
+        },
+        realPath,
+      }),
     realPath,
   }
 }
@@ -4167,7 +4216,7 @@ describe('the socket a confined child may announce', () => {
     const refused = await runConfined({
       executable: [LOCAL_LAUNCHER],
       temporaryDirectory: '/scratch',
-      pieces: [confinedListening, done('ok')],
+      pieces: asksThroughSocket(RUN_SOCKET),
     })
     expect(errorOf(refused.outcome as { ok: boolean; error?: string })).toContain(RUN_SOCKET)
   })
@@ -4577,15 +4626,15 @@ describe('the socket check against the resolved TMPDIR', () => {
   }
 
   const refusals: [string, Partial<ConfinedPlan>, string, string][] = [
-    ['a socket outside the real TMPDIR', { temporaryDirectory: '/link', realPath: landsThrough({ '/link': '/real' }) }, socketUnder('/tmp'), '"/link"'],
+    ['a socket outside the real TMPDIR', { temporaryDirectory: '/link', realPath: landsThrough({ '/link': '/real' }) }, socketUnder('/tmp'), 'TMPDIR ("/link")'],
     [
       'a socket under the link that lands outside the real TMPDIR',
       { temporaryDirectory: '/link', realPath: landsThrough({ [socketUnder('/link')]: socketUnder('/elsewhere'), '/link': '/real' }) },
       socketUnder('/link'),
-      '"/link"',
+      'TMPDIR ("/link")',
     ],
-    ['a socket of another service', { temporaryDirectory: '/scratch' }, '/run/user/1000/bus', '"/scratch"'],
-    ['a socket that resolves to nothing', { temporaryDirectory: '/scratch', realPath: path => (path === '/scratch' ? path : undefined) }, socketUnder('/scratch'), '"/scratch"'],
+    ['a socket of another service', { temporaryDirectory: '/scratch' }, '/run/user/1000/bus', 'TMPDIR ("/scratch")'],
+    ['a socket that resolves to nothing', { temporaryDirectory: '/scratch', realPath: path => (path === '/scratch' ? path : undefined) }, socketUnder('/scratch'), 'TMPDIR ("/scratch")'],
     [
       'a socket that cannot be looked at',
       {
@@ -4596,9 +4645,9 @@ describe('the socket check against the resolved TMPDIR', () => {
         },
       },
       socketUnder('/scratch'),
-      '"/scratch"',
+      'TMPDIR ("/scratch")',
     ],
-    ['a TMPDIR that leads nowhere', { temporaryDirectory: '/gone', realPath: path => (path === '/gone' ? undefined : path) }, socketUnder('/gone'), '"/gone"'],
+    ['a TMPDIR that leads nowhere', { temporaryDirectory: '/gone', realPath: path => (path === '/gone' ? undefined : path) }, socketUnder('/gone'), 'TMPDIR ("/gone")'],
     [
       'a TMPDIR that cannot be looked at',
       {
@@ -4609,9 +4658,9 @@ describe('the socket check against the resolved TMPDIR', () => {
         },
       },
       socketUnder('/gone'),
-      '"/gone"',
+      'TMPDIR ("/gone")',
     ],
-    ['a socket elsewhere with no TMPDIR set', {}, '/var/tmp/codemode-run-aB3dE9/bridge.sock', '"/tmp"'],
+    ['a socket elsewhere with no TMPDIR set', {}, '/var/tmp/codemode-run-aB3dE9/bridge.sock', 'TMPDIR unset, so /tmp'],
   ]
   for (const [name, plan, socketPath, temporary] of refusals) {
     test(`${name} is refused with a line naming the announced path and TMPDIR, and nothing is posted`, async () => {
@@ -4620,18 +4669,43 @@ describe('the socket check against the resolved TMPDIR', () => {
       expect(outcome.ok).toBe(false)
       expect(error).toContain('refused')
       expect(error).toContain(JSON.stringify(socketPath))
-      expect(error).toContain(`TMPDIR ${temporary}`)
+      expect(error).toContain(temporary)
       expect(posts).toEqual([])
     })
   }
 
-  test('a socket is refused even when the script asked for nothing', async () => {
-    const { outcome } = await runConfined({
-      executable: [LOCAL_LAUNCHER],
-      pieces: [line({ type: 'listening', socketPath: '/run/user/1000/bus' }), done('ok')],
+  const BUS = '/run/user/1000/bus'
+  const refusalLine = (where: string, reason: string): string =>
+    `codemode refused the script: the child announced the socket "${BUS}", but the bridge answers only on a run directory's socket under ${where}: ${reason}`
+  const NOT_A_RUN_SOCKET = 'it is not the socket of a run directory the launcher made there'
+  const WORDINGS: [string, Partial<ConfinedPlan>, string, string][] = [
+    ['a TMPDIR that is set', { temporaryDirectory: '/scratch' }, 'TMPDIR ("/scratch")', NOT_A_RUN_SOCKET],
+    ['a TMPDIR written as /tmp', { temporaryDirectory: '/tmp' }, 'TMPDIR ("/tmp")', NOT_A_RUN_SOCKET],
+    ['an unset TMPDIR', {}, 'TMPDIR unset, so /tmp', NOT_A_RUN_SOCKET],
+    ['an empty TMPDIR', { temporaryDirectory: '' }, 'TMPDIR ("") is not an absolute path, so /tmp', NOT_A_RUN_SOCKET],
+    ['a relative TMPDIR', { temporaryDirectory: './tmp' }, 'TMPDIR ("./tmp") is not an absolute path, so /tmp', NOT_A_RUN_SOCKET],
+    ['a TMPDIR that cannot be read', { temporaryDirectoryUnreadable: 'env.get denied' }, 'TMPDIR', 'the bridge could not read TMPDIR: env.get denied'],
+  ]
+  for (const [name, plan, where, reason] of WORDINGS) {
+    test(`the refusal under ${name} reads as one plain line`, async () => {
+      const { outcome } = await runConfined({ ...plan, executable: [LOCAL_LAUNCHER], pieces: asksThroughSocket(BUS) })
+      expect(outcome).toEqual({ ok: false, error: refusalLine(where, reason) })
     })
-    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('/run/user/1000/bus')
-  })
+  }
+
+  for (const [name, value, isFallback] of [
+    ['unset', undefined, true],
+    ['empty', '', true],
+    ['relative', 'relative/tmp', true],
+    ['written as /tmp', '/tmp', false],
+    ['absolute', '/scratch', false],
+  ] as const) {
+    test(`a TMPDIR that is ${name} is ${isFallback ? '' : 'not '}marked as the fallback`, async () => {
+      const found = await new LauncherCache().temporaryDirectory({ read: async () => value, realPath: async path => path })
+      const written = isFallback ? '/tmp' : value
+      expect(found).toEqual({ written, real: written, ...(isFallback ? { fallback: { value } } : {}) })
+    })
+  }
 
   test('TMPDIR is resolved once for the runs of one session', async () => {
     const session = await confinedSession({ executable: [LOCAL_LAUNCHER], temporaryDirectory: '/scratch', pieces: asksThroughSocket(socketUnder('/scratch')) })
@@ -4716,6 +4790,40 @@ describe('the token of a run', () => {
     expect(published.join('')).not.toContain(token)
   })
 
+  for (const [name, plan, expected] of [
+    ['the spawn error', { spawnQuotesInput: true }, 'could not run'],
+    ["the child's standard error", { childPrints: token => ({ stream: 'stderr', text: `could not parse ${token} of the script` }), pieces: [], exit: 3 }, 'exited with code 3'],
+  ] as [string, ConfinedPlan, string][]) {
+    test(`is in no error line, even when ${name} quotes the run request`, async () => {
+      const { outcome, spawned } = await runConfined({ ...plan, executable: [LOCAL_LAUNCHER] })
+      const token = tokenOf(spawned[0]?.input)
+      expect(token).toMatch(/^[0-9a-f]{32}$/)
+      const error = errorOf(outcome as { ok: boolean; error?: string })
+      expect(error).toContain(expected)
+      expect(error).toContain('the script')
+      expect(error).not.toContain(token)
+    })
+  }
+
+  // Each text is one the bridge shortens before it shows it, placed so that the shortening falls inside the token.
+  const SHORTENED: [string, (token: string) => { stream: 'stdout' | 'stderr'; text: string }][] = [
+    ['standard error whose kept tail starts inside it', token => ({ stream: 'stderr', text: `${token}   ${'x'.repeat(1970)}` })],
+    ['a malformed line that starts with it', token => ({ stream: 'stdout', text: `${token} is not a message\n` })],
+    ['a malformed line cut inside it', token => ({ stream: 'stdout', text: `${'x'.repeat(190)}${token}\n` })],
+    ['an announced socket path cut inside it', token => ({ stream: 'stdout', text: line({ type: 'listening', socketPath: `/${'x'.repeat(189)}${token}` }) + call(1, 'Read', {}) })],
+    ['a nested call argument cut inside it', token => ({ stream: 'stdout', text: confinedListening + call(1, 'Read', { file_path: `/${'x'.repeat(50)}${token}` }) })],
+  ]
+  for (const [name, childPrints] of SHORTENED) {
+    test(`no part of it survives in the error of ${name}`, async () => {
+      const { outcome, spawned } = await runConfined({ executable: [LOCAL_LAUNCHER], pieces: [], exit: 1, childPrints })
+      const token = tokenOf(spawned[0]?.input)
+      const error = errorOf(outcome as { ok: boolean; error?: string })
+      expect(outcome.ok).toBe(false)
+      const parts = Array.from({ length: token.length - 7 }, (_, at) => token.slice(at, at + 8))
+      expect(parts.filter(part => error.includes(part))).toEqual([])
+    })
+  }
+
   test('is in no error line, even when the transport quotes the posted answer', async () => {
     const { outcome, spawned } = await runConfined({ executable: [LOCAL_LAUNCHER], pieces: askingRead, postQuotesBody: true })
     const token = tokenOf(spawned[0]?.input)
@@ -4727,10 +4835,15 @@ describe('the token of a run', () => {
 })
 
 describe('the launcher and the output file through the registered hook', () => {
-  /** Starts the session, which forgets what an earlier session learned of the platform and the launcher. */
-  const newSession = async ($: Engine, on: On): Promise<void> => {
+  /**
+   * Starts the session, which forgets what an earlier session learned of the platform and the launcher, under a clock
+   * that moves only when the test moves it, so no bounded wait passes on its own.
+   */
+  const newSession = async ($: Engine, on: On): Promise<MockClock> => {
+    const clock = mock.clock(on)
     standInRegistration(on, () => [])
     await startSession($)
+    return clock
   }
 
   test('on Linux the child is spawned through the launcher found by the host', async ($, on) => {
@@ -4799,7 +4912,7 @@ describe('the launcher and the output file through the registered hook', () => {
 
   test('a socket outside the host temporary directory is refused', async ($, on) => {
     const stand = standIn(on, {
-      pieces: [line({ type: 'listening', socketPath: '/home/owner/codemode-run-aB3dE9/bridge.sock' }), done('ok')],
+      pieces: asksThroughSocket('/home/owner/codemode-run-aB3dE9/bridge.sock'),
       platform: 'Linux\n',
       hostEnv: { HOME, TMPDIR: '/scratch' },
       executables: [PINNED_LAUNCHER],
@@ -4829,6 +4942,191 @@ describe('the launcher and the output file through the registered hook', () => {
     expect(stand.posts.map(post => post.socketPath)).toEqual([socketUnder('/real'), socketUnder('/real')])
     expect(asked.filter(path => path === '/link')).toHaveLength(1)
   })
+
+  const SCRATCH_SOCKET = socketUnder('/scratch')
+  const scratchListening = line({ type: 'listening', socketPath: SCRATCH_SOCKET })
+  const readOfA = call(1, 'Read', { file_path: '/a' })
+  const UNDER_SCRATCH = { platform: 'Linux\n', hostEnv: { HOME, TMPDIR: '/scratch' }, executables: [PINNED_LAUNCHER] }
+
+  /** A `$.fs.stat` of the run's socket that answers only once `answer` is called; every other path resolves at once. */
+  const heldSocketStat = () => {
+    let answer: (realPath: string | undefined) => void = () => {}
+    const held = new Promise<string | undefined>(resolve => {
+      answer = resolve
+    })
+    // Turns of the microtask queue, with no timer: enough for the line the stream prints next to be handled first.
+    const answerLater = async (realPath: string | undefined): Promise<void> => {
+      for (let turn = 0; turn < 1000; turn += 1) await undefined
+      answer(realPath)
+    }
+    return {
+      realPath: (path: string) => (path === SCRATCH_SOCKET ? held : path),
+      answer: (realPath: string | undefined) => () => answer(realPath),
+      // The bridge reads no further while a call waits for the check, so this answer comes from outside the stream.
+      answerLater: (realPath: string | undefined) => () => void answerLater(realPath),
+    }
+  }
+
+  test('a run with no nested call ends ok when its socket is gone by the time it is looked at', async ($, on) => {
+    const stat = heldSocketStat()
+    const stand = standIn(on, {
+      ...UNDER_SCRATCH,
+      realPath: stat.realPath,
+      pieces: [scratchListening, done('ok'), { run: stat.answer(undefined) }],
+    })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(reply.result).toBe('ok')
+    expect(stand.posts).toEqual([])
+  })
+
+  test('a run with no nested call ends ok when its socket lands elsewhere, and nothing is posted', async ($, on) => {
+    const stand = standIn(on, {
+      ...UNDER_SCRATCH,
+      realPath: path => (path === SCRATCH_SOCKET ? '/run/user/1000/bus' : path),
+      pieces: [scratchListening, done('ok')],
+    })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(reply.result).toBe('ok')
+    expect(stand.posts).toEqual([])
+  })
+
+  for (const [name, landed] of [
+    ['lands elsewhere', '/run/user/1000/bus'],
+    ['is gone', undefined],
+  ] as const) {
+    test(`a call made while the socket is being looked at never runs when the socket ${name}`, async ($, on) => {
+      const stat = heldSocketStat()
+      const stand = standIn(on, {
+        ...UNDER_SCRATCH,
+        realPath: stat.realPath,
+        pieces: [scratchListening, { run: stat.answerLater(landed) }, readOfA, done('ok')],
+      })
+      await newSession($, on)
+      const reply = await callCodemode($)
+      expect(reply.deny).toContain(SCRATCH_SOCKET)
+      expect(stand.toolsSeen).toEqual([])
+      expect(stand.posts).toEqual([])
+    })
+  }
+
+  test('a refused run ends its child at once, while the child still waits for the answer', async ($, on) => {
+    const stand = standIn(on, {
+      ...UNDER_SCRATCH,
+      realPath: path => (path === SCRATCH_SOCKET ? '/run/user/1000/bus' : path),
+      pieces: [scratchListening, readOfA, { waitForPosts: 1 }],
+    })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(reply.deny).toContain(SCRATCH_SOCKET)
+    expect(stand.childrenClosed).toBe(1)
+  })
+
+  test('a call made while the socket is being looked at runs and is answered once the socket is accepted', async ($, on) => {
+    const stat = heldSocketStat()
+    const stand = standIn(on, {
+      ...UNDER_SCRATCH,
+      realPath: stat.realPath,
+      pieces: [scratchListening, { run: stat.answerLater(SCRATCH_SOCKET) }, readOfA, { waitForPosts: 1 }, done('ok')],
+    })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(reply.result).toBe('ok')
+    expect(stand.toolsSeen).toEqual(['Read'])
+    expect(stand.posts.map(post => post.socketPath)).toEqual([SCRATCH_SOCKET])
+    expect(stand.posts[0]?.body).toEqual({ id: 1, ok: true, text: 'FIXTURE-CONTENT' })
+  })
+
+  /** Starts a run under a clock that moves only when the test moves it, and tells whether the run has returned. */
+  const startHeld = async ($: Engine, on: On, plan: Omit<Plan, 'realPath'>, socketStat: (clock: MockClock) => Promise<string>) => {
+    const stand = standIn(on, { ...plan, realPath: path => (path === SCRATCH_SOCKET ? socketStat(clock) : path) })
+    const clock: MockClock = await newSession($, on)
+    let isBack = false
+    const reply = callCodemode($).then(value => {
+      isBack = true
+      return value
+    })
+    await clock.settle()
+    return { clock, stand, reply, isBack: () => isBack }
+  }
+  const unanswered = (): Promise<string> => new Promise(() => {})
+  const NOT_CHECKED_IN_TIME = 'it could not be checked within 10 seconds'
+
+  for (const [name, extra] of [
+    ['the stat of the socket', {}],
+    ['the read of TMPDIR', { unansweredVariable: 'TMPDIR' }],
+  ] as const) {
+    test(`a call waiting on ${name} that never answers refuses the run at 10 seconds and never runs`, async ($, on) => {
+      const run = await startHeld($, on, { ...UNDER_SCRATCH, ...extra, pieces: [scratchListening, readOfA, { waitForPosts: 1 }] }, unanswered)
+      await run.clock.advance(9_999)
+      expect(run.isBack()).toBe(false)
+      await run.clock.advance(1)
+      expect(run.isBack()).toBe(true)
+      expect((await run.reply).deny).toContain(NOT_CHECKED_IN_TIME)
+      expect(run.stand.toolsSeen).toEqual([])
+      expect(run.stand.posts).toEqual([])
+    })
+  }
+
+  test('a socket looked at after 9.9 seconds is accepted and the waiting call runs', async ($, on) => {
+    const run = await startHeld($, on, { ...UNDER_SCRATCH, pieces: [scratchListening, readOfA, { waitForPosts: 1 }, done('ok')] }, clock =>
+      clock.sleep(9_900).then(() => SCRATCH_SOCKET),
+    )
+    await run.clock.advance(9_900)
+    expect(run.isBack()).toBe(true)
+    expect((await run.reply).result).toBe('ok')
+    expect(run.stand.toolsSeen).toEqual(['Read'])
+    expect(run.stand.posts).toHaveLength(1)
+  })
+
+  for (const [name, ending, exit] of [
+    ['ended well with a call it did not await', [done('ok')], 0],
+    ['timed out in the child', [failedDone('the script timed out')], 0],
+    ['lost its child', [], 1],
+  ] as const) {
+    test(`a run that ${name} while the socket is never looked at returns at 10 seconds with the refusal`, async ($, on) => {
+      const run = await startHeld($, on, { ...UNDER_SCRATCH, exit, pieces: [scratchListening, readOfA, ...ending] }, unanswered)
+      await run.clock.advance(10_000)
+      expect(run.isBack()).toBe(true)
+      expect((await run.reply).deny).toContain(NOT_CHECKED_IN_TIME)
+      expect(run.stand.toolsSeen).toEqual([])
+    })
+  }
+
+  test('a run with no nested call ends ok without waiting out a stat that never answers', async ($, on) => {
+    const run = await startHeld($, on, { ...UNDER_SCRATCH, pieces: [scratchListening, done('ok')] }, unanswered)
+    expect(run.isBack()).toBe(true)
+    expect((await run.reply).result).toBe('ok')
+  })
+
+  // `/codemode-run-aB3dE9/bridge.sock` takes 32 bytes, so the resolved TMPDIR takes the rest of the length.
+  for (const [name, real, bytes, isAccepted] of [
+    ['of 107 bytes', `/${'a'.repeat(74)}`, 107, true],
+    ['of 108 bytes', `/${'a'.repeat(75)}`, 108, false],
+    ['of 107 bytes with two-byte characters', `/${'é'.repeat(37)}`, 107, true],
+    ['of 108 bytes in 71 characters', `/a${'é'.repeat(37)}`, 108, false],
+  ] as const) {
+    test(`a resolved socket path ${name} is ${isAccepted ? 'answered' : 'refused before the call runs'}`, async ($, on) => {
+      const stand = standIn(on, {
+        ...UNDER_SCRATCH,
+        hostEnv: { HOME, TMPDIR: '/link' },
+        realPath: landsThrough({ '/link': real }),
+        pieces: asksThroughSocket(socketUnder('/link')),
+      })
+      await newSession($, on)
+      const reply = await callCodemode($)
+      if (isAccepted) {
+        expect(reply.result).toBe('ok')
+        expect(stand.posts.map(post => post.socketPath)).toEqual([socketUnder(real)])
+      } else {
+        expect(reply.deny).toContain('TMPDIR ("/link")')
+        expect(reply.deny).toContain(`takes ${bytes} bytes, over the 107`)
+        expect(stand.toolsSeen).toEqual([])
+        expect(stand.posts).toEqual([])
+      }
+    })
+  }
 
   test('a spawn that cannot start makes the next run look the launcher up again', async ($, on) => {
     const stand = standIn(on, {

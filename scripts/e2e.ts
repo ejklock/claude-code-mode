@@ -114,7 +114,7 @@ function codemodeResult(events: Event[], tool: string = TOOL, calling?: string):
 
 type Scenario = {
   name: string
-  rules: { permissions: { allow: string[]; deny?: string[] } }
+  rules: { permissions: { allow: string[]; deny?: string[]; additionalDirectories?: string[] } }
   mode?: string
   /** `fake` connects the stand-in MCP server; `none` runs strict with no server at all; `late` connects it with its tool listed only once the script writes a marker file. */
   mcp?: McpKind
@@ -207,7 +207,8 @@ const CHILD_STATUS = [
 const SCENARIOS: Scenario[] = [
   {
     name: 'confined child',
-    rules: { permissions: { allow: ['Read', 'Bash(echo:*)', 'Bash(curl:*)', 'Bash(pgrep:*)', 'Bash(cat:*)', TOOL] } },
+    // The child's status is under `/proc`, which `cat` may read only as one of the session's directories.
+    rules: { permissions: { allow: ['Read', 'Bash(echo:*)', 'Bash(curl:*)', 'Bash(pgrep:*)', 'Bash(cat:*)', TOOL], additionalDirectories: ['/proc'] } },
     outsideSocket: true,
     script: file =>
       [

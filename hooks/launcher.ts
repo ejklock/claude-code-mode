@@ -12,6 +12,8 @@ export type LauncherEnvironment = {
 /** The launcher's temporary directory: as the launcher was given it, and where it lands once every link is followed. */
 export type TemporaryDirectory = {
   written: string
+  /** Set when `TMPDIR` gave no usable absolute directory, so `written` is the fallback; holds what it did give. */
+  fallback?: { value: string | undefined }
   /** Absent when the directory could not be resolved. */
   real: string | undefined
 }
@@ -186,15 +188,18 @@ export class LauncherCache {
    * session; a directory that could not be resolved is not kept, so the next run tries again.
    *
    * @param {TemporaryDirectoryReaders} readers - The host's `TMPDIR` and its path resolution.
-   * @returns {Promise<TemporaryDirectory>} The directory as the launcher chose it, and its real path when it has one.
+   * @returns {Promise<TemporaryDirectory>} The directory as the launcher chose it, whether it is the fallback, and its
+   *   real path when it has one.
    * @throws {Error} When `TMPDIR` cannot be read.
    */
   async temporaryDirectory(readers: TemporaryDirectoryReaders): Promise<TemporaryDirectory> {
     if (this.temporary !== undefined) return this.temporary
-    const written = launcherTemporaryDirectory(await readers.read())
+    const value = await readers.read()
+    const written = launcherTemporaryDirectory(value)
+    const chosen = written === value ? { written } : { written, fallback: { value } }
     const real = await readers.realPath(written).catch(() => undefined)
-    if (real === undefined) return { written, real }
-    this.temporary = { written, real }
+    if (real === undefined) return { ...chosen, real }
+    this.temporary = { ...chosen, real }
     return this.temporary
   }
 

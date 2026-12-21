@@ -331,10 +331,10 @@ impl Steps for Launch {
 /// fork worked, and the helper reports its process id once it has released every descriptor but its pipe ends.
 ///
 /// The helper holds the read end of a pipe whose write end the launcher keeps open across the exec, so the command
-/// holds it, and so does each process the command passes it to: a shell's children inherit it, while Node marks the
-/// descriptors it was started with close-on-exec, so its children do not. The end of that pipe, which comes when the
-/// last holder is gone however it ended, is the helper's cue to remove the directory tree; a byte on the pipe is the
-/// same cue after a refusal.
+/// holds it, and so does each process the command passes it to: a shell's children inherit it, while Node usually
+/// marks the descriptors it was started with close-on-exec, so its children usually do not hold it. The end of that
+/// pipe, which comes when the last holder is gone however it ended, is the helper's cue to remove the directory tree; a
+/// byte on the pipe is the same cue after a refusal.
 #[derive(Debug)]
 struct Remover {
     command: OwnedFd,

@@ -1010,6 +1010,30 @@ for (const message of [
     assert.deepEqual(await runDirectoriesOnceCleaned(temporary), [])
   })
 
+  it('a short TMPDIR link to a long real directory refuses the run before the nested call writes its file', async () => {
+    const long = join(fresh('launcher-long-'), 'x'.repeat(100))
+    mkdirSync(long)
+    const temporary = join(fresh('launcher-link-'), 'tmp')
+    symlinkSync(long, temporary)
+    // The child listens on the path as written, which must fit a Unix socket path for the run to reach its call.
+    assert.ok(Buffer.byteLength(`${temporary}/codemode-run-XXXXXX/bridge.sock`) <= 107)
+    const target = join(fresh('launcher-target-'), 'written.txt')
+    const host = makeHost({
+      spawn: realSpawn({ TMPDIR: temporary }),
+      post: realPost,
+      launcher: realLauncherHost(temporary),
+      callTool: async () => {
+        writeFileSync(target, 'written')
+        return { result: 'unused', text: 'done' } as Awaited<ReturnType<BridgeHost['callTool']>>
+      },
+    })
+    const script = `text(await tools.Write({ file_path: ${JSON.stringify(target)}, content: 'written' }))`
+    const outcome = await new CodemodeBridge(host, 20_000).run(script, 'run-1')
+    assert.equal(existsSync(target), false)
+    assert.match(failureOf(outcome), /refused.*TMPDIR.*over the 107/)
+    assert.deepEqual(await runDirectoriesOnceCleaned(temporary), [])
+  })
+
   it('the pattern the end-to-end run searches with finds the confined node process and not the launcher helper', async () => {
     const temporary = fresh('launcher-tmp-')
     // A plugin root of its own, so no child another test started matches.

@@ -1,0 +1,1214 @@
+//! Drives the built launcher as the bridge will: a real process confined around Node, probed from inside.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+const REFUSED_PREFIX: &str = "codemode-launcher: refused: ";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+
+/// A fresh directory that is removed when it goes out of scope.
+struct Scratch {
+    path: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Scratch {
+        let id = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("launcher-test-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).expect("create scratch dir");
+        let path = fs::canonicalize(&path).expect("canonicalize scratch dir");
+        Scratch { path }
+    }
+
+    fn child(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct Outcome {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Outcome {
+    fn lines(&self) -> Vec<&str> {
+        self.stdout.lines().collect()
+    }
+}
+
+/// What the launcher is given besides its arguments, HOME and TMPDIR.
+#[derive(Default)]
+struct Extras {
+    /// Bytes written to the launcher's stdin.
+    stdin: Vec<u8>,
+    /// Environment variables set for the launcher.
+    env: Vec<(&'static str, String)>,
+    /// A file the launcher inherits as file descriptors 3 and 40.
+    inherited_file: Option<PathBuf>,
+}
+
+/// The descriptor numbers the inherited file is opened as.
+const INHERITED_DESCRIPTORS: [libc::c_int; 2] = [3, 40];
+
+/// Starts the launcher with piped output and the given extras.
+fn spawn_launcher(args: &[&str], home: &Path, tmpdir: &Path, extras: &Extras) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codemode-launcher"));
+    command
+        .args(args)
+        .env("HOME", home)
+        .env("TMPDIR", tmpdir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in &extras.env {
+        command.env(name, value);
+    }
+    if let Some(path) = &extras.inherited_file {
+        let file = fs::File::open(path).expect("open the descriptor file");
+        // SAFETY: F_DUPFD on a descriptor this process owns; the copy sits above the standard descriptors.
+        let high = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 10) };
+        assert!(high >= 10, "duplicate the descriptor");
+        // SAFETY: the closure only calls dup2, which is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                for descriptor in INHERITED_DESCRIPTORS {
+                    if libc::dup2(high, descriptor) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn().expect("start the launcher");
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    let _ = stdin.write_all(&extras.stdin);
+    child
+}
+
+/// Runs the launcher with the given arguments, HOME and TMPDIR, and waits for it with a time limit.
+fn run_launcher(args: &[&str], home: &Path, tmpdir: &Path) -> Outcome {
+    run_launcher_with(args, home, tmpdir, &Extras::default())
+}
+
+fn run_launcher_with(args: &[&str], home: &Path, tmpdir: &Path, extras: &Extras) -> Outcome {
+    finish(spawn_launcher(args, home, tmpdir, extras))
+}
+
+/// Waits for a started launcher with a time limit and collects its output.
+fn finish(mut child: Child) -> Outcome {
+    let mut stdout = child.stdout.take().expect("stdout pipe");
+    let mut stderr = child.stderr.take().expect("stderr pipe");
+    let out_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the launcher") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the launcher did not finish within {PROBE_TIMEOUT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Outcome {
+        code: status.code(),
+        stdout: out_reader.join().expect("stdout reader"),
+        stderr: err_reader.join().expect("stderr reader"),
+    }
+}
+
+/// Runs a Node script confined by the launcher; `script_args` become `process.argv[1..]`.
+fn confined_node(
+    reads: &[&Path],
+    script: &str,
+    script_args: &[&str],
+    home: &Path,
+    tmpdir: &Path,
+) -> Outcome {
+    finish(spawn_node(
+        reads,
+        script,
+        script_args,
+        home,
+        tmpdir,
+        &Extras::default(),
+    ))
+}
+
+/// Starts a confined Node script and returns without waiting for it.
+fn spawn_node(
+    reads: &[&Path],
+    script: &str,
+    script_args: &[&str],
+    home: &Path,
+    tmpdir: &Path,
+    extras: &Extras,
+) -> Child {
+    let prelude = "const fs = require('node:fs');\n\
+        const out = (value) => process.stdout.write(String(value) + '\\n');\n\
+        const attempt = (run) => { try { const value = run(); return value === undefined ? 'ok' : 'ok:' + value; } catch (error) { return error.code; } };\n";
+    let source = format!("{prelude}{script}");
+    let mut args: Vec<&str> = Vec::new();
+    let read_strings: Vec<String> = reads
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    for read in &read_strings {
+        args.push("--read");
+        args.push(read);
+    }
+    args.extend(["--", "node", "-e", &source]);
+    args.extend(script_args);
+    spawn_launcher(&args, home, tmpdir, extras)
+}
+
+/// The home directory and temporary directory every confined test starts from.
+struct Setup {
+    _scratch: Scratch,
+    home: PathBuf,
+    tmpdir: PathBuf,
+}
+
+impl Setup {
+    fn new() -> Setup {
+        let scratch = Scratch::new();
+        let home = scratch.child("home");
+        let tmpdir = scratch.child("tmp");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&tmpdir).unwrap();
+        Setup {
+            _scratch: scratch,
+            home,
+            tmpdir,
+        }
+    }
+
+    fn outside(&self, name: &str) -> PathBuf {
+        self._scratch.child(name)
+    }
+}
+
+/// Reads the first line the child prints, failing the test when it takes too long.
+fn first_line(child: &mut Child) -> String {
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = sender.send(line);
+    });
+    match receiver.recv_timeout(PROBE_TIMEOUT) {
+        Ok(line) => line.trim_end().to_string(),
+        Err(_) => {
+            let _ = child.kill();
+            panic!("the child printed nothing within {PROBE_TIMEOUT:?}");
+        }
+    }
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+#[test]
+fn files_outside_the_read_list_are_denied() {
+    let scratch = Scratch::new();
+    let outside = scratch.child("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("note.txt"), "private").unwrap();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[],
+        "out(attempt(() => fs.readFileSync(process.argv[1], 'utf8')));",
+        &[path_str(&outside.join("note.txt"))],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EACCES"]);
+}
+
+#[test]
+fn files_in_the_owner_ssh_directory_are_denied() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::write(home.join(".ssh/known_hosts"), "host key").unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[],
+        "out(attempt(() => fs.readFileSync(process.argv[1] + '/.ssh/known_hosts', 'utf8')));",
+        &[path_str(&home)],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EACCES"]);
+}
+
+#[test]
+fn files_under_a_read_path_are_readable() {
+    let scratch = Scratch::new();
+    let plugin = scratch.child("plugin");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(plugin.join("entry.txt"), "plugin content").unwrap();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[&plugin],
+        "out(attempt(() => fs.readFileSync(process.argv[1] + '/entry.txt', 'utf8')));",
+        &[path_str(&plugin)],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["ok:plugin content"]);
+}
+
+#[test]
+fn files_under_a_read_path_cannot_be_written() {
+    let scratch = Scratch::new();
+    let plugin = scratch.child("plugin");
+    fs::create_dir_all(&plugin).unwrap();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[&plugin],
+        "out(attempt(() => fs.writeFileSync(process.argv[1] + '/planted.txt', 'x')));",
+        &[path_str(&plugin)],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EACCES"]);
+    assert!(!plugin.join("planted.txt").exists());
+}
+
+#[test]
+fn files_in_the_run_directory_can_be_written_and_read_back() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[],
+        "const file = process.env.CODEMODE_RUN_DIR + '/result.txt';\n\
+         out(attempt(() => fs.writeFileSync(file, 'data')));\n\
+         out(attempt(() => fs.readFileSync(file, 'utf8')));",
+        &[],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["ok", "ok:data"]);
+}
+
+#[test]
+fn files_in_a_sibling_of_the_run_directory_cannot_be_written() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    let sibling = tmpdir.join("sibling");
+    fs::create_dir_all(&sibling).unwrap();
+
+    let run = confined_node(
+        &[],
+        "out(attempt(() => fs.writeFileSync(process.argv[1] + '/planted.txt', 'x')));",
+        &[path_str(&sibling)],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EACCES"]);
+    assert!(!sibling.join("planted.txt").exists());
+}
+
+#[test]
+fn files_reached_through_a_symlink_in_the_run_directory_stay_denied() {
+    let scratch = Scratch::new();
+    let outside = scratch.child("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("note.txt"), "private").unwrap();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[],
+        "const link = process.env.CODEMODE_RUN_DIR + '/link';\n\
+         out(attempt(() => fs.symlinkSync(process.argv[1], link)));\n\
+         out(attempt(() => fs.readFileSync(link, 'utf8')));",
+        &[path_str(&outside.join("note.txt"))],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["ok", "EACCES"]);
+}
+
+#[test]
+fn sockets_over_tcp_ipv4_are_refused_with_eperm() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[],
+        "const socket = require('node:net').connect({ host: '127.0.0.1', port: 9 });\n\
+         socket.on('error', (error) => out(error.code));\n\
+         socket.on('connect', () => out('connected'));",
+        &[],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EPERM"]);
+}
+
+#[test]
+fn sockets_over_tcp_ipv6_are_refused_with_eperm() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[],
+        "const socket = require('node:net').connect({ host: '::1', port: 9 });\n\
+         socket.on('error', (error) => out(error.code));\n\
+         socket.on('connect', () => out('connected'));",
+        &[],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EPERM"]);
+}
+
+#[test]
+fn sockets_over_udp_are_refused_with_eperm() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[],
+        "const socket = require('node:dgram').createSocket('udp4');\n\
+         socket.on('error', (error) => { out(error.code); socket.close(); });\n\
+         socket.on('listening', () => { out('bound'); socket.close(); });\n\
+         socket.bind(0, '127.0.0.1');",
+        &[],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EPERM"]);
+}
+
+#[test]
+fn sockets_served_in_the_run_directory_can_be_reached_from_outside() {
+    let setup = Setup::new();
+    let mut child = spawn_node(
+        &[],
+        "const net = require('node:net');\n\
+         const path = process.env.CODEMODE_RUN_DIR + '/answer.sock';\n\
+         const server = net.createServer((peer) => { peer.end('hello'); server.close(); });\n\
+         server.on('error', (error) => out('server:' + error.code));\n\
+         server.listen(path, () => out(path));",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+        &Extras::default(),
+    );
+
+    let path = first_line(&mut child);
+    let mut reply = String::new();
+    let connected =
+        UnixStream::connect(&path).and_then(|mut stream| stream.read_to_string(&mut reply));
+    let status = child.wait().expect("wait for the child");
+
+    assert!(connected.is_ok(), "connect to {path}: {connected:?}");
+    assert_eq!(reply, "hello");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn sockets_connecting_to_a_pathname_socket_outside_the_read_list_are_refused_with_eperm() {
+    let setup = Setup::new();
+    let served = setup.outside("served.sock");
+    let listener = UnixListener::bind(&served).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let run = confined_node(
+        &[],
+        "const socket = require('node:net').connect(process.argv[1]);\n\
+         socket.on('error', (error) => out(error.code));\n\
+         socket.on('connect', () => { out('connected'); socket.destroy(); });",
+        &[path_str(&served)],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EPERM"]);
+    let accepted = listener.accept();
+    assert_eq!(
+        accepted.err().map(|error| error.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "the server saw a connection"
+    );
+}
+
+#[test]
+fn sockets_connecting_to_an_abstract_socket_are_refused_with_eperm() {
+    let setup = Setup::new();
+    let name = format!("launcher-test-{}", std::process::id());
+    let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let listener = UnixListener::bind_addr(&address).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let run = confined_node(
+        &[],
+        "const socket = require('node:net').connect(String.fromCharCode(0) + process.argv[1]);\n\
+         socket.on('error', (error) => out(error.code));\n\
+         socket.on('connect', () => { out('connected'); socket.destroy(); });",
+        &[&name],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EPERM"]);
+    assert_eq!(
+        listener.accept().err().map(|error| error.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "the server saw a connection"
+    );
+}
+
+#[test]
+fn sockets_of_a_unix_datagram_or_seqpacket_pair_are_refused_with_eperm() {
+    let setup = Setup::new();
+    let source = "import socket, errno\n\
+        for kind in (socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):\n\
+        \x20   try:\n\
+        \x20       socket.socketpair(socket.AF_UNIX, kind)\n\
+        \x20       print('created')\n\
+        \x20   except OSError as error:\n\
+        \x20       print(errno.errorcode[error.errno])\n";
+
+    let run = run_launcher(&["--", "python3", "-c", source], &setup.home, &setup.tmpdir);
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EPERM", "EPERM"]);
+}
+
+#[test]
+fn sockets_cannot_send_a_datagram_to_a_server_outside_the_read_list() {
+    let setup = Setup::new();
+    let served = setup.outside("datagram.sock");
+    let server = UnixDatagram::bind(&served).unwrap();
+    server.set_nonblocking(true).unwrap();
+    let source = "import socket, sys\n\
+        try:\n\
+        \x20   pair = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)\n\
+        \x20   pair[0].sendto(b'leak', sys.argv[1])\n\
+        \x20   print('sent')\n\
+        except OSError as error:\n\
+        \x20   print('blocked')\n";
+
+    let run = run_launcher(
+        &["--", "python3", "-c", source, path_str(&served)],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["blocked"]);
+    let mut buffer = [0u8; 16];
+    assert_eq!(
+        server.recv(&mut buffer).err().map(|error| error.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "the server received a datagram"
+    );
+}
+
+#[test]
+fn sockets_of_a_unix_stream_pair_work() {
+    let setup = Setup::new();
+    let source = "import socket\n\
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+        left.sendall(b'ping')\n\
+        print(right.recv(4).decode())\n";
+
+    let run = run_launcher(&["--", "python3", "-c", source], &setup.home, &setup.tmpdir);
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["ping"]);
+}
+
+#[test]
+fn sockets_allow_node_to_spawn_a_child_with_pipes_and_ipc_and_to_start_a_worker() {
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "const { spawn, execFileSync } = require('node:child_process');\n\
+         const { Worker } = require('node:worker_threads');\n\
+         out(execFileSync(process.execPath, ['-e', 'process.stdout.write(\"sync\")']).toString());\n\
+         const child = spawn(process.execPath, ['-e', 'process.send(\"over ipc\"); process.stdout.write(\"piped\")'], { stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });\n\
+         let piped = '';\n\
+         child.stdout.on('data', (chunk) => { piped += chunk; });\n\
+         child.on('message', (message) => out(message));\n\
+         child.on('close', (code) => {\n\
+           out(piped + ':' + code);\n\
+           const worker = new Worker('require(\"node:worker_threads\").parentPort.postMessage(\"from worker\")', { eval: true });\n\
+           worker.on('message', (message) => out(message));\n\
+           worker.on('error', (error) => out('worker:' + error.code));\n\
+         });",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["sync", "over ipc", "piped:0", "from worker"]);
+}
+
+#[test]
+fn sockets_of_the_unix_datagram_type_are_refused_with_eperm() {
+    let setup = Setup::new();
+    let source = "import socket, errno\n\
+        for kind in (socket.SOCK_DGRAM, socket.SOCK_SEQPACKET):\n\
+        \x20   try:\n\
+        \x20       socket.socket(socket.AF_UNIX, kind)\n\
+        \x20       print('created')\n\
+        \x20   except OSError as error:\n\
+        \x20       print(errno.errorcode[error.errno])\n";
+
+    let run = run_launcher(&["--", "python3", "-c", source], &setup.home, &setup.tmpdir);
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EPERM", "EPERM"]);
+}
+
+#[test]
+fn sockets_of_the_unix_family_cannot_be_bound_outside_the_run_directory() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    let sibling = tmpdir.join("sibling");
+    fs::create_dir_all(&sibling).unwrap();
+
+    let run = confined_node(
+        &[],
+        "const server = require('node:net').createServer();\n\
+         server.on('error', (error) => out(error.code));\n\
+         server.listen(process.argv[1] + '/answer.sock', () => { out('bound'); server.close(); });",
+        &[path_str(&sibling)],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EACCES"]);
+    assert!(!sibling.join("answer.sock").exists());
+}
+
+#[test]
+fn environment_the_root_cgroup_cannot_be_read() {
+    if !Path::new("/sys/fs/cgroup/cgroup.procs").exists() {
+        eprintln!("skipped: this host has no cgroup version 2 root");
+        return;
+    }
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "out(attempt(() => fs.readFileSync('/sys/fs/cgroup/cgroup.procs', 'utf8').length));",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EACCES"]);
+}
+
+#[test]
+fn environment_the_own_cgroup_limit_is_readable_or_absent_never_denied() {
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "const own = fs.readFileSync('/proc/self/cgroup', 'utf8').split('\\n').find((line) => line.startsWith('0::'));\n\
+         const directory = '/sys/fs/cgroup' + own.slice(3);\n\
+         out(attempt(() => fs.readFileSync(directory + '/memory.max', 'utf8').length > 0));",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    let answer = run.lines().first().copied().unwrap_or_default().to_string();
+    assert!(
+        answer == "ok:true" || answer == "ENOENT",
+        "answer: {answer}"
+    );
+}
+
+const OWN_CGROUP_DIRECTORY: &str = "const own = fs.readFileSync('/proc/self/cgroup', 'utf8').split('\\n').find((line) => line.startsWith('0::'));\n\
+    const directory = '/sys/fs/cgroup' + own.slice(3);\n";
+
+#[test]
+fn environment_the_own_cgroup_directory_can_be_neither_listed_nor_read_for_its_processes() {
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        &format!(
+            "{OWN_CGROUP_DIRECTORY}\
+             out(attempt(() => fs.readFileSync(directory + '/cgroup.procs', 'utf8').length));\n\
+             out(attempt(() => fs.readdirSync(directory).length));"
+        ),
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EACCES", "EACCES"]);
+}
+
+#[test]
+fn environment_node_still_sizes_itself_from_its_own_cgroup() {
+    let setup = Setup::new();
+    let probe = "const os = require('node:os');\n\
+        process.stdout.write(`${os.availableParallelism()} ${process.constrainedMemory()}\\n`);";
+    let unconfined = Command::new("node")
+        .args(["-e", probe])
+        .output()
+        .expect("run node without the launcher");
+    let expected = String::from_utf8(unconfined.stdout).unwrap();
+
+    let run = run_launcher(&["--", "node", "-e", probe], &setup.home, &setup.tmpdir);
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.stdout, expected);
+}
+
+#[test]
+fn environment_variables_that_reach_the_owner_services_are_removed() {
+    let setup = Setup::new();
+    let extras = Extras {
+        env: vec![
+            ("SSH_AUTH_SOCK", "/run/user/1000/ssh-agent.sock".to_string()),
+            (
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/run/user/1000/bus".to_string(),
+            ),
+            ("CODEMODE_TEST_PASSTHROUGH", "kept".to_string()),
+        ],
+        ..Extras::default()
+    };
+
+    let child = spawn_node(
+        &[],
+        "out(process.env.SSH_AUTH_SOCK);\n\
+         out(process.env.DBUS_SESSION_BUS_ADDRESS);\n\
+         out(process.env.CODEMODE_TEST_PASSTHROUGH);\n\
+         out(typeof process.env.PATH);",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+        &extras,
+    );
+    let run = finish(child);
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["undefined", "undefined", "kept", "string"]);
+}
+
+/// The Landlock ABI version the running kernel offers, or 0 when it offers none.
+fn landlock_abi() -> i64 {
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const CREATE_RULESET_VERSION: libc::c_ulong = 1;
+    // SAFETY: with the version flag the call takes a null attribute and size 0, and only returns the version.
+    let version = unsafe {
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            std::ptr::null::<libc::c_void>(),
+            0 as libc::size_t,
+            CREATE_RULESET_VERSION,
+        )
+    };
+    version.max(0)
+}
+
+#[test]
+fn signals_to_a_process_outside_are_refused_when_the_kernel_scopes_signals() {
+    let setup = Setup::new();
+    let mut outside = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("start the target");
+    let abi = landlock_abi();
+
+    let run = confined_node(
+        &[],
+        "out(attempt(() => process.kill(Number(process.argv[1]), 'SIGTERM')));",
+        &[&outside.id().to_string()],
+        &setup.home,
+        &setup.tmpdir,
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let still_running = outside.try_wait().expect("poll the target").is_none();
+    let _ = outside.kill();
+    let _ = outside.wait();
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    if abi >= 6 {
+        assert_eq!(
+            run.lines(),
+            ["EPERM"],
+            "branch: Landlock ABI {abi} scopes signals"
+        );
+        assert!(still_running, "the signal reached the process outside");
+    } else {
+        assert_eq!(
+            run.lines(),
+            ["ok:true"],
+            "branch: Landlock ABI {abi} has no signal scope"
+        );
+        assert!(!still_running, "the signal was delivered below ABI 6");
+    }
+}
+
+#[test]
+fn signals_to_the_confined_process_itself_work() {
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "process.on('SIGUSR2', () => out('handled'));\n\
+         out(attempt(() => process.kill(process.pid, 'SIGUSR2')));\n\
+         setTimeout(() => {}, 200);",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["ok:true", "handled"]);
+}
+
+#[test]
+fn descriptors_inherited_from_the_caller_are_closed_in_the_child() {
+    let setup = Setup::new();
+    let secret = setup.outside("secret.txt");
+    fs::write(&secret, "private").unwrap();
+    let extras = Extras {
+        inherited_file: Some(secret.clone()),
+        ..Extras::default()
+    };
+
+    let child = spawn_node(
+        &[],
+        "out(attempt(() => fs.readSync(40, Buffer.alloc(16), 0, 16, 0)));\n\
+         out(attempt(() => fs.readlinkSync('/proc/self/fd/3') === process.argv[1]));\n\
+         out(attempt(() => fs.readFileSync(process.argv[1], 'utf8')));",
+        &[path_str(&secret)],
+        &setup.home,
+        &setup.tmpdir,
+        &extras,
+    );
+    let run = finish(child);
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EBADF", "ok:false", "EACCES"]);
+}
+
+#[test]
+fn descriptors_for_standard_input_output_and_error_still_work() {
+    let setup = Setup::new();
+    let extras = Extras {
+        stdin: b"from the caller".to_vec(),
+        ..Extras::default()
+    };
+
+    let child = spawn_node(
+        &[],
+        "out(fs.readFileSync(0, 'utf8'));\n\
+         fs.writeSync(2, 'to stderr');",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+        &extras,
+    );
+    let run = finish(child);
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["from the caller"]);
+    assert_eq!(run.stderr, "to stderr");
+}
+
+#[test]
+fn process_is_locked_down_by_no_new_privs_and_a_seccomp_filter() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[],
+        "for (const line of fs.readFileSync('/proc/self/status', 'utf8').split('\\n')) {\n\
+           if (line.startsWith('NoNewPrivs:') || line.startsWith('Seccomp:')) out(line.replace(/\\s+/g, ' '));\n\
+         }",
+        &[],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["NoNewPrivs: 1", "Seccomp: 2"]);
+}
+
+#[test]
+fn process_gets_a_private_run_directory_under_the_temp_directory() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(
+        &[],
+        "const dir = process.env.CODEMODE_RUN_DIR;\n\
+         out(dir);\n\
+         out((fs.statSync(dir).mode & 0o777).toString(8));\n\
+         out(fs.statSync(dir).isDirectory());",
+        &[],
+        &home,
+        &tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    let lines = run.lines();
+    assert_eq!(lines.len(), 3, "output: {:?}", run.stdout);
+    let dir = Path::new(lines[0]);
+    assert_eq!(dir.parent(), Some(tmpdir.as_path()));
+    let name = dir.file_name().and_then(|name| name.to_str()).unwrap();
+    assert!(
+        name.starts_with("codemode-run-") && name.len() == "codemode-run-".len() + 6,
+        "name: {name}"
+    );
+    assert_eq!(lines[1], "700");
+    assert_eq!(lines[2], "true");
+}
+
+#[test]
+fn process_exit_code_of_the_command_is_passed_through() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = confined_node(&[], "process.exit(3);", &[], &home, &tmpdir);
+
+    assert_eq!(run.code, Some(3), "stderr: {}", run.stderr);
+}
+
+fn assert_refused_without_running(run: &Outcome) {
+    assert_eq!(
+        run.code,
+        Some(125),
+        "stdout: {} stderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(run.stdout.is_empty(), "the command ran: {}", run.stdout);
+    let lines: Vec<&str> = run.stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "stderr: {:?}", run.stderr);
+    assert!(lines[0].starts_with(REFUSED_PREFIX), "line: {}", lines[0]);
+    assert!(
+        lines[0].len() > REFUSED_PREFIX.len(),
+        "the line gives no reason"
+    );
+}
+
+#[test]
+fn process_refuses_a_command_that_is_not_on_the_path() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = run_launcher(&["--", "codemode-no-such-command"], &home, &tmpdir);
+
+    assert_refused_without_running(&run);
+}
+
+#[test]
+fn process_refuses_a_command_line_without_the_separator() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = run_launcher(
+        &["node", "-e", "process.stdout.write('ran')"],
+        &home,
+        &tmpdir,
+    );
+
+    assert_refused_without_running(&run);
+}
+
+#[test]
+fn process_refuses_a_command_line_without_a_command() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = run_launcher(&["--read", path_str(&home), "--"], &home, &tmpdir);
+
+    assert_refused_without_running(&run);
+}
+
+#[test]
+fn process_refuses_a_read_option_without_a_path() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = run_launcher(&["--read"], &home, &tmpdir);
+
+    assert_refused_without_running(&run);
+}
+
+#[test]
+fn process_refuses_a_read_path_that_is_the_root_directory() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = run_launcher(
+        &[
+            "--read",
+            "/",
+            "--",
+            "node",
+            "-e",
+            "process.stdout.write('ran')",
+        ],
+        &home,
+        &tmpdir,
+    );
+
+    assert_refused_without_running(&run);
+}
+
+#[test]
+fn process_refuses_a_read_path_that_is_the_home_directory() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = run_launcher(
+        &[
+            "--read",
+            path_str(&home),
+            "--",
+            "node",
+            "-e",
+            "process.stdout.write('ran')",
+        ],
+        &home,
+        &tmpdir,
+    );
+
+    assert_refused_without_running(&run);
+}
+
+#[test]
+fn process_refuses_a_read_path_that_reaches_the_root_through_a_symlink() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+    let link = scratch.child("to-root");
+    std::os::unix::fs::symlink("/", &link).unwrap();
+
+    let run = run_launcher(
+        &[
+            "--read",
+            path_str(&link),
+            "--",
+            "node",
+            "-e",
+            "process.stdout.write('ran')",
+        ],
+        &home,
+        &tmpdir,
+    );
+
+    assert_refused_without_running(&run);
+}
+
+#[test]
+fn process_refuses_a_relative_read_path() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = run_launcher(
+        &[
+            "--read",
+            "relative/path",
+            "--",
+            "node",
+            "-e",
+            "process.stdout.write('ran')",
+        ],
+        &home,
+        &tmpdir,
+    );
+
+    assert_refused_without_running(&run);
+}
+
+#[test]
+fn process_refuses_a_command_the_kernel_cannot_execute() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+    fs::create_dir_all(scratch.child("tools")).unwrap();
+    let broken = scratch.child("tools/broken-command");
+    fs::write(&broken, "#!/nonexistent/interpreter\n").unwrap();
+    fs::set_permissions(&broken, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let run = run_launcher(&["--", path_str(&broken)], &home, &tmpdir);
+
+    assert_refused_without_running(&run);
+    assert!(
+        run.stderr.contains("exec the command"),
+        "stderr: {}",
+        run.stderr
+    );
+    assert_eq!(run_dirs_in(&tmpdir), Vec::<String>::new());
+}
+
+#[test]
+fn process_leaves_the_run_directory_of_a_successful_run_for_the_caller() {
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "out(process.env.CODEMODE_RUN_DIR);",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run_dirs_in(&setup.tmpdir).len(), 1);
+}
+
+/// The names of the run directories under a temporary directory.
+fn run_dirs_in(tmpdir: &Path) -> Vec<String> {
+    fs::read_dir(tmpdir)
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("codemode-run-"))
+        .collect()
+}
+
+#[test]
+fn process_leaves_no_run_directory_behind_when_it_refuses_before_creating_one() {
+    let scratch = Scratch::new();
+    let home = scratch.child("home");
+    fs::create_dir_all(&home).unwrap();
+    let tmpdir = scratch.child("tmp");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run = run_launcher(&["--read", "/", "--", "node"], &home, &tmpdir);
+
+    assert_refused_without_running(&run);
+    assert_eq!(fs::read_dir(&tmpdir).unwrap().count(), 0);
+}

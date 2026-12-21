@@ -12,9 +12,12 @@ import type {
   ToolInfo,
 } from 'claude-code'
 
+import { OUTPUT_BUDGET, withinBudget } from '../shared/budget.ts'
 import { toScriptIdentifier } from '../shared/identifier.ts'
+import { LAUNCHER_REFUSED_EXIT, confinedArgv, isRunSocketPath, launcherRefusalLine, missingLauncherLine } from './launcher.ts'
+import type { LauncherLookup, TemporaryDirectory } from './launcher.ts'
 import { ANSWER_PATH, CODEMODE_TOOL_ID, isExposedTool, isTmpdir, parseChildMessage } from '../shared/protocol.ts'
-import type { CallAnswer, ChildMessage, McpTool, RunRequest } from '../shared/protocol.ts'
+import type { CallAnswer, CallResult, ChildMessage, McpTool, RunRequest } from '../shared/protocol.ts'
 import type { CodemodeCall, CodemodeCallState, CodemodeRun } from '../types/index.d.ts'
 
 /**
@@ -48,6 +51,26 @@ export type BridgeHost = {
   tmpdir?: () => TmpdirState
   /** Keeps what a read learned for the session. With `tmpdir`, it lets the bridge read at all. */
   keepTmpdir?: (answer: TmpdirAnswer) => void
+  /**
+   * What the bridge asks of the host to start the child through the confinement launcher. Absent, the child starts
+   * as the node command alone; present, a run whose platform cannot be determined, or a Linux run for which no
+   * launcher is found, is refused. The launcher removes the run directory itself when the child ends.
+   */
+  launcher?: {
+    /** How the run starts; rejects when the host's platform cannot be determined. */
+    lookUp: () => Promise<LauncherLookup>
+    /** Drops the launcher the session kept. */
+    forget: () => void
+    /** The `TMPDIR` the launcher was started with, and where it lands. */
+    temporaryDirectory: () => Promise<TemporaryDirectory>
+    /** Where the path lands once every symbolic link is followed; absent when it leads nowhere. */
+    realPath: (path: string) => Promise<string | undefined>
+  }
+  /**
+   * Stores an output past the budget outside the child and resolves to the file's path, or rejects with the reason it
+   * could not. Absent, such an output is cut and says it could not be saved.
+   */
+  saveOutput?: (whole: string) => Promise<string>
 }
 
 /** The session's knowledge of the Bash tool's temporary directory: `known` holds the value, `none` is an allowed read that gave none. */
@@ -76,7 +99,7 @@ const REASON_CHARS = 120
 const ARGS_CHARS = 80
 
 type Settled = {
-  answer: CallAnswer
+  answer: CallResult
   state: Exclude<CodemodeCallState, 'running'>
   reason?: string
   /** Ledger only: the call may have taken effect though no answer says so; the transcript state stays as it is. */
@@ -395,10 +418,17 @@ type CallMessage = Extract<ChildMessage, { type: 'call' }>
 type DoneMessage = Extract<ChildMessage, { type: 'done' }>
 
 type RunState = {
-  socketPath: string | undefined
+  /** The secret this run's child was given; every answer posted carries it. */
+  token: string
+  /** Settles once the child's `listening` line was checked, to the socket the answers go to, or `undefined` when it was refused. */
+  socket: Promise<string | undefined> | undefined
   closing: DoneMessage | undefined
   /** The child's output stream finished; a closing line may or may not have come. */
   childEnded: boolean
+  /** The child was started through the launcher, so its exit code 125 is the launcher's refusal. */
+  confined: boolean
+  /** How the child ended, when its stream finished. */
+  exitCode: number | null | undefined
   problem: string | undefined
   stderr: string
   /** The MCP tool names this run's script may call, besides the built-ins; a tool found while a call waited joins it. */
@@ -414,6 +444,13 @@ type RunState = {
   ledger: CallLedger
 }
 
+const TOKEN_BYTES = 16
+
+/** A run's token: random bytes in lowercase hex, which reach only this run's child, on its standard input. */
+function newRunToken(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(TOKEN_BYTES)), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
 function newRunState(tracker: RunTracker, mcpNames: Set<string>): RunState {
   let abort = (): void => {}
   const aborted = new Promise<void>(resolve => {
@@ -424,11 +461,14 @@ function newRunState(tracker: RunTracker, mcpNames: Set<string>): RunState {
     close = resolve
   })
   return {
+    token: newRunToken(),
     closed,
     close,
-    socketPath: undefined,
+    socket: undefined,
     closing: undefined,
     childEnded: false,
+    confined: false,
+    exitCode: undefined,
     problem: undefined,
     stderr: '',
     mcpNames,
@@ -457,13 +497,29 @@ const BAD_LINE_CHARS = 200
 const RESERVED_KEYS = ['tool', 'tool_use_id', 'consent', 'agentId']
 
 /** Cuts a byte stream into whole lines; a line may span pieces or share one. */
-class LineSplitter {
-  private pending = ''
+export class LineSplitter {
+  /** The pieces of the line still open, joined only once its newline arrives. */
+  private pending: string[] = []
 
+  /**
+   * Takes one chunk and returns the lines it completes. Only the new chunk is searched for a newline, so a line that
+   * arrives in many chunks costs time linear in its length.
+   *
+   * @param {string} text - The next chunk of the stream.
+   * @returns {string[]} The completed lines that are not blank, in order.
+   */
   push(text: string): string[] {
-    const pieces = (this.pending + text).split('\n')
-    this.pending = pieces.pop() ?? ''
-    return pieces.filter(piece => piece.trim() !== '')
+    const lines: string[] = []
+    let start = 0
+    for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', start)) {
+      this.pending.push(text.slice(start, end))
+      const line = this.pending.length === 1 ? (this.pending[0] ?? '') : this.pending.join('')
+      this.pending = []
+      if (line.trim() !== '') lines.push(line)
+      start = end + 1
+    }
+    if (start < text.length) this.pending.push(text.slice(start))
+    return lines
   }
 }
 
@@ -488,12 +544,39 @@ export class CodemodeBridge {
     const tracker = new RunTracker(this.host, runId)
     await tracker.begin(code)
     const tmpdir = await this.sessionTmpdir(tracker)
-    const request: RunRequest = { code, timeoutMs: this.timeoutMs, mcpTools, ...(tmpdir === undefined ? {} : { tmpdir }) }
     const state = newRunState(tracker, new Set(mcpTools.map(tool => tool.name)))
+    const { token } = state
+    const request: RunRequest = { code, timeoutMs: this.timeoutMs, token, mcpTools, ...(tmpdir === undefined ? {} : { tmpdir }) }
     const exit = await this.readChild(JSON.stringify(request), state)
     await this.awaitAnswers(state)
     await tracker.finish()
+    await this.applyBudget(state)
     return this.outcome(state, exit)
+  }
+
+  /** Cuts the output the result will show, saving the whole of it first, as the child sends it whole. */
+  private async applyBudget(state: RunState): Promise<void> {
+    const { closing } = state
+    if (closing === undefined || (closing.ok && state.problem !== undefined)) return
+    state.closing = { ...closing, output: await this.withinBudget(closing.output) }
+  }
+
+  private async withinBudget(output: string): Promise<string> {
+    if (output.length <= OUTPUT_BUDGET) return output
+    const saved = await this.saveWhole(output)
+    return withinBudget(output, OUTPUT_BUDGET, () => {
+      if (saved.ok) return saved.path
+      throw new Error(saved.reason)
+    })
+  }
+
+  private async saveWhole(whole: string): Promise<{ ok: true; path: string } | { ok: false; reason: string }> {
+    try {
+      if (this.host.saveOutput === undefined) throw new Error('the host has no place to keep it')
+      return { ok: true, path: await this.host.saveOutput(whole) }
+    } catch (error) {
+      return { ok: false, reason: errorMessage(error) }
+    }
   }
 
   /**
@@ -502,7 +585,8 @@ export class CodemodeBridge {
    * grace, then the ledger lists it as unknown.
    */
   private async awaitAnswers(state: RunState): Promise<void> {
-    const settled = Promise.allSettled(state.answers)
+    // The socket check is waited for too: a run with no nested call is refused for its socket as well.
+    const settled = Promise.allSettled([state.socket, ...state.answers])
     if (state.closing?.ok === true && state.problem === undefined) {
       await settled
       return
@@ -570,15 +654,19 @@ export class CodemodeBridge {
   }
 
   private async readChild(input: string, state: RunState): Promise<string> {
-    const argv = [this.host.nodeCommand, `${this.host.pluginRoot}/child/launch.mjs`]
+    const argv = await this.childArgv(state)
+    if (argv === undefined) return 'did not start'
     const stream = this.host.spawn({ argv, input })
     const lines = new LineSplitter()
+    let hasStarted = false
     try {
       while (state.closing === undefined || state.problem === undefined) {
         const next = await Promise.race([stream.next(), state.aborted])
         if (next === undefined) break
+        hasStarted = true
         if (next.done) {
           state.childEnded = true
+          state.exitCode = next.value.code
           return this.describeExit(next.value.code, next.value.signal)
         }
         this.takeChunk(next.value, lines, state)
@@ -587,8 +675,37 @@ export class CodemodeBridge {
       stream.return({ code: null, signal: null }).catch(() => undefined)
       return 'killed by the mod'
     } catch (error) {
+      // The engine rejects the first read of a child that cannot start: the launcher kept for the session may be gone.
+      if (state.confined && !hasStarted) this.host.launcher?.forget()
       recordProblem(state, `the codemode child could not run: ${errorMessage(error)}`)
       return 'did not start'
+    }
+  }
+
+  /**
+   * The command that starts the child. Where the host confines it, a run with no launcher found, a platform that could
+   * not be determined, or a lookup that failed, ends here as a recorded problem and no child starts: a missing
+   * confinement never means an unconfined run.
+   *
+   * @param {RunState} state - The run, which takes the problem and learns whether the launcher starts the child.
+   * @returns {Promise<string[] | undefined>} The argument vector, or `undefined` when the run was refused.
+   */
+  private async childArgv(state: RunState): Promise<string[] | undefined> {
+    const { pluginRoot, nodeCommand, launcher } = this.host
+    const plain = [nodeCommand, `${pluginRoot}/child/launch.mjs`]
+    if (launcher === undefined) return plain
+    try {
+      const found = await launcher.lookUp()
+      if (found.kind === 'unconfined') return plain
+      if (found.kind === 'missing') {
+        recordProblem(state, missingLauncherLine(found.searched, pluginRoot))
+        return undefined
+      }
+      state.confined = true
+      return confinedArgv(found.path, pluginRoot, nodeCommand)
+    } catch (error) {
+      recordProblem(state, `codemode refused the script: the confinement launcher could not be looked up: ${errorMessage(error)}`)
+      return undefined
     }
   }
 
@@ -613,32 +730,66 @@ export class CodemodeBridge {
 
   private handleMessage(message: ChildMessage, state: RunState): void {
     if (message.type === 'listening') {
-      state.socketPath = message.socketPath
+      state.socket = this.acceptSocket(message.socketPath, state)
     } else if (message.type === 'done') {
       state.closing = message
       state.close()
-    } else if (state.socketPath === undefined) {
+    } else if (state.socket === undefined) {
       recordProblem(state, 'the codemode child asked for a tool before it announced its socket')
     } else {
-      state.answers.push(this.serve(message, state.socketPath, state))
+      state.answers.push(this.serve(message, state.socket, state))
     }
   }
 
-  private async serve(call: CallMessage, socketPath: string, state: RunState): Promise<void> {
+  /**
+   * The socket the answers go to. A confined child may announce only a path that lands on the socket of a run
+   * directory under the temporary directory, both resolved: anything else, such as a link to a socket of another
+   * service, ends the run with an error that names the path and `TMPDIR`, so the unconfined bridge never connects
+   * there. The answers go where the path landed when it was checked. Another run's socket passes this check, and its
+   * child refuses answers that lack its token. An unconfined run keeps the path it was given.
+   *
+   * @param {string} socketPath - The path from the child's `listening` line.
+   * @param {RunState} state - The run, which takes the problem when the path is refused.
+   * @returns {Promise<string | undefined>} The path to post to, or `undefined` once the run was refused.
+   */
+  private async acceptSocket(socketPath: string, state: RunState): Promise<string | undefined> {
+    const { launcher } = this.host
+    if (!state.confined || launcher === undefined) return socketPath
+    let temporary = 'TMPDIR'
+    let refusal: string
+    try {
+      const { written, real } = await launcher.temporaryDirectory()
+      temporary = `TMPDIR ${JSON.stringify(written)}`
+      if (real === undefined) {
+        refusal = 'that directory could not be resolved'
+      } else {
+        const landed = await launcher.realPath(socketPath)
+        if (landed !== undefined && isRunSocketPath(landed, real)) return landed
+        refusal = 'it is not the socket of a run directory the launcher made there'
+      }
+    } catch (error) {
+      refusal = `it could not be checked: ${errorMessage(error)}`
+    }
+    const named = JSON.stringify(socketPath.slice(0, BAD_LINE_CHARS))
+    recordProblem(state, `codemode refused the script: the child announced the socket ${named}, which the bridge will not answer on under ${temporary}: ${refusal}`)
+    return undefined
+  }
+
+  private async serve(call: CallMessage, socket: Promise<string | undefined>, state: RunState): Promise<void> {
+    const socketPath = await socket
+    if (socketPath === undefined) return
     state.ledger.begin(call)
     await state.tracker.startCall(call)
     const settled = await this.execute(call, state)
     state.ledger.settle(call.id, settled)
     await state.tracker.settleCall(call.id, settled)
     try {
-      await this.host.post(`http://bridge${ANSWER_PATH}`, {
-        method: 'POST',
-        body: JSON.stringify(settled.answer),
-        socketPath,
-      })
+      const body: CallAnswer = { ...settled.answer, token: state.token }
+      await this.host.post(`http://bridge${ANSWER_PATH}`, { method: 'POST', body: JSON.stringify(body), socketPath })
     } catch (error) {
       // The child may be ending on a script error: the read goes on for its closing line, but only for the grace.
-      state.problem ??= `the answer to a nested call could not reach the child: ${errorMessage(error)}`
+      // The reason may quote the request, which holds the run's token, so the token is cut out of it.
+      state.problem ??= `the answer to a nested call could not reach the child: ${errorMessage(error).replaceAll(state.token, '[token]')}`
       void this.host.sleep(CLOSING_GRACE_MS).then(state.abort, state.abort)
     }
   }
@@ -846,6 +997,7 @@ export class CodemodeBridge {
       return `${state.closing.error}${printed}${late}`
     }
     if (state.problem !== undefined) return state.problem
+    if (state.confined && state.exitCode === LAUNCHER_REFUSED_EXIT) return launcherRefusalLine(state.stderr)
     const stderr = state.stderr.trim() === '' ? '' : `\n${state.stderr.trim()}`
     return `the codemode child ${exit} without a closing line${stderr}`
   }

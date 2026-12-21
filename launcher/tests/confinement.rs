@@ -60,12 +60,52 @@ struct Extras {
     stdin: Vec<u8>,
     /// Environment variables set for the launcher.
     env: Vec<(&'static str, String)>,
-    /// A file the launcher inherits as file descriptors 3 and 40.
+    /// A file the launcher inherits as each of the `INHERITED_DESCRIPTORS`.
     inherited_file: Option<PathBuf>,
+    /// Start the launcher as the leader of its own process group.
+    own_process_group: bool,
 }
 
-/// The descriptor numbers the inherited file is opened as.
-const INHERITED_DESCRIPTORS: [libc::c_int; 2] = [3, 40];
+/// The descriptor numbers the inherited file is opened as: the low ones the launcher would otherwise hand to its own
+/// files, and one far above them.
+const INHERITED_DESCRIPTORS: [libc::c_int; 6] = [3, 7, 8, 9, 10, 40];
+
+/// Those of them the caller marks close-on-exec; the rest reach the launcher without the flag.
+const CLOSE_ON_EXEC_DESCRIPTORS: [libc::c_int; 2] = [7, 9];
+
+/// The lowest number of the copy the inherited descriptors are made from, above every one of them.
+const COPY_SOURCE_FLOOR: libc::c_int = 100;
+
+/// Has the command about to start inherit the file at `path` as each of the `INHERITED_DESCRIPTORS`.
+fn hand_down(command: &mut Command, path: &Path) {
+    let file = fs::File::open(path).expect("open the descriptor file");
+    // SAFETY: F_DUPFD on a descriptor this process owns; the copy sits above the standard descriptors.
+    let high = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, COPY_SOURCE_FLOOR) };
+    assert!(high >= COPY_SOURCE_FLOOR, "duplicate the descriptor");
+    // SAFETY: the closure only calls dup2 and fcntl, which are async-signal-safe.
+    unsafe { command.pre_exec(move || place_inherited(high)) };
+}
+
+/// Places `source` on each inherited descriptor number and marks those the caller holds close-on-exec.
+fn place_inherited(source: libc::c_int) -> std::io::Result<()> {
+    for descriptor in INHERITED_DESCRIPTORS {
+        // SAFETY: dup2 takes integers only.
+        succeeded(unsafe { libc::dup2(source, descriptor) })?;
+    }
+    for descriptor in CLOSE_ON_EXEC_DESCRIPTORS {
+        // SAFETY: F_SETFD takes an integer flag only.
+        succeeded(unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
+    Ok(())
+}
+
+/// The last system error when a system call returned a negative result.
+fn succeeded(result: libc::c_int) -> std::io::Result<()> {
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Starts the launcher with piped output and the given extras.
 fn spawn_launcher(args: &[&str], home: &Path, tmpdir: &Path, extras: &Extras) -> Child {
@@ -80,22 +120,11 @@ fn spawn_launcher(args: &[&str], home: &Path, tmpdir: &Path, extras: &Extras) ->
     for (name, value) in &extras.env {
         command.env(name, value);
     }
+    if extras.own_process_group {
+        command.process_group(0);
+    }
     if let Some(path) = &extras.inherited_file {
-        let file = fs::File::open(path).expect("open the descriptor file");
-        // SAFETY: F_DUPFD on a descriptor this process owns; the copy sits above the standard descriptors.
-        let high = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 10) };
-        assert!(high >= 10, "duplicate the descriptor");
-        // SAFETY: the closure only calls dup2, which is async-signal-safe.
-        unsafe {
-            command.pre_exec(move || {
-                for descriptor in INHERITED_DESCRIPTORS {
-                    if libc::dup2(high, descriptor) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
+        hand_down(&mut command, path);
     }
     let mut child = command.spawn().expect("start the launcher");
     let mut stdin = child.stdin.take().expect("stdin pipe");
@@ -372,28 +401,25 @@ fn files_in_a_sibling_of_the_run_directory_cannot_be_written() {
 }
 
 #[test]
-fn files_reached_through_a_symlink_in_the_run_directory_stay_denied() {
-    let scratch = Scratch::new();
-    let outside = scratch.child("outside");
+fn files_reached_through_a_symlink_planted_in_the_run_directory_stay_denied() {
+    let setup = Setup::new();
+    let outside = setup.outside("outside");
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("note.txt"), "private").unwrap();
-    let home = scratch.child("home");
-    fs::create_dir_all(&home).unwrap();
-    let tmpdir = scratch.child("tmp");
-    fs::create_dir_all(&tmpdir).unwrap();
-
-    let run = confined_node(
-        &[],
-        "const link = process.env.CODEMODE_RUN_DIR + '/link';\n\
-         out(attempt(() => fs.symlinkSync(process.argv[1], link)));\n\
-         out(attempt(() => fs.readFileSync(link, 'utf8')));",
-        &[path_str(&outside.join("note.txt"))],
-        &home,
-        &tmpdir,
+    let (mut child, mut reader, run_dir) = spawn_waiting_node(
+        &setup,
+        "out(attempt(() => fs.readFileSync(dir + '/link/note.txt', 'utf8')));",
+        &Extras::default(),
     );
 
-    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
-    assert_eq!(run.lines(), ["ok", "EACCES"]);
+    std::os::unix::fs::symlink(&outside, run_dir.join("link")).unwrap();
+    fs::write(run_dir.join("go"), "").unwrap();
+    let mut answer = String::new();
+    reader.read_line(&mut answer).expect("read the answer");
+    let status = child.wait().expect("wait for the launcher");
+
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(answer.trim_end(), "EACCES");
 }
 
 #[test]
@@ -887,6 +913,46 @@ fn descriptors_inherited_from_the_caller_are_closed_in_the_child() {
     assert_eq!(run.lines(), ["EBADF", "ok:false", "EACCES"]);
 }
 
+/// What the descriptors above standard error point at, read from an `ls -ln /proc/self/fd` listing, less the one
+/// `ls` opens on that directory to list it.
+fn targets_above_standard_error(listing: &str) -> Vec<&str> {
+    listing
+        .lines()
+        .filter_map(|line| line.split_once(" -> "))
+        .filter(|(entry, _)| {
+            let number = entry.split_whitespace().next_back();
+            number
+                .and_then(|number| number.parse::<u32>().ok())
+                .is_some_and(|number| number > 2)
+        })
+        .map(|(_, target)| target)
+        .filter(|target| !(target.starts_with("/proc/") && target.ends_with("/fd")))
+        .collect()
+}
+
+#[test]
+fn the_command_inherits_one_descriptor_above_standard_error_and_it_is_a_pipe() {
+    let setup = Setup::new();
+    let held = setup.outside("held.txt");
+    fs::write(&held, "private").unwrap();
+    let extras = Extras {
+        inherited_file: Some(held),
+        ..Extras::default()
+    };
+
+    let run = run_launcher_with(
+        &["--", "ls", "-ln", "/proc/self/fd"],
+        &setup.home,
+        &setup.tmpdir,
+        &extras,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    let targets = targets_above_standard_error(&run.stdout);
+    assert_eq!(targets.len(), 1, "listing: {}", run.stdout);
+    assert!(targets[0].starts_with("pipe:["), "listing: {}", run.stdout);
+}
+
 #[test]
 fn descriptors_for_standard_input_output_and_error_still_work() {
     let setup = Setup::new();
@@ -1175,19 +1241,249 @@ fn process_refuses_a_command_the_kernel_cannot_execute() {
 }
 
 #[test]
-fn process_leaves_the_run_directory_of_a_successful_run_for_the_caller() {
+fn cleanup_removes_the_run_directory_when_the_command_ends() {
+    let setup = Setup::new();
+
+    let run = run_launcher(&["--", "true"], &setup.home, &setup.tmpdir);
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run_dirs_once_cleaned(&setup.tmpdir), Vec::<String>::new());
+}
+
+/// How long the helper that removes the run directory may take once the command is gone.
+const CLEANUP_WAIT: Duration = Duration::from_secs(2);
+
+/// The run directories left under a temporary directory once the helper is done, polled for at most
+/// [`CLEANUP_WAIT`].
+fn run_dirs_once_cleaned(tmpdir: &Path) -> Vec<String> {
+    let deadline = std::time::Instant::now() + CLEANUP_WAIT;
+    loop {
+        let left = run_dirs_in(tmpdir);
+        if left.is_empty() || std::time::Instant::now() > deadline {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A script prelude that prints the run directory, then waits until the test creates a file named `go` in it.
+const WAIT_FOR_GO: &str = "const dir = process.env.CODEMODE_RUN_DIR;\n\
+    out(dir);\n\
+    const pause = new Int32Array(new SharedArrayBuffer(4));\n\
+    for (let i = 0; i < 1000 && !fs.existsSync(dir + '/go'); i++) Atomics.wait(pause, 0, 0, 20);\n";
+
+/// Starts a confined script that prints its run directory and waits for the `go` file, and returns the child
+/// with a reader of its output and the run directory it printed.
+fn spawn_waiting_node(
+    setup: &Setup,
+    script: &str,
+    extras: &Extras,
+) -> (Child, BufReader<std::process::ChildStdout>, PathBuf) {
+    let mut child = spawn_node(
+        &[],
+        &format!("{WAIT_FOR_GO}{script}"),
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+        extras,
+    );
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout pipe"));
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read the run directory");
+    let run_dir = PathBuf::from(line.trim_end());
+    assert!(run_dir.is_dir(), "run directory {line:?}");
+    (child, reader, run_dir)
+}
+
+#[test]
+fn cleanup_removes_a_socket_a_file_and_a_subdirectory_the_command_made() {
     let setup = Setup::new();
 
     let run = confined_node(
         &[],
-        "out(process.env.CODEMODE_RUN_DIR);",
+        "const net = require('node:net');\n\
+         const dir = process.env.CODEMODE_RUN_DIR;\n\
+         fs.writeFileSync(dir + '/result.txt', 'data');\n\
+         fs.mkdirSync(dir + '/sub');\n\
+         fs.writeFileSync(dir + '/sub/inner.txt', 'data');\n\
+         const server = net.createServer();\n\
+         server.listen(dir + '/answer.sock', () => {\n\
+           out(['answer.sock', 'result.txt', 'sub/inner.txt'].map((name) => fs.existsSync(dir + '/' + name)).join());\n\
+           process.exit(0);\n\
+         });",
         &[],
         &setup.home,
         &setup.tmpdir,
     );
 
     assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
-    assert_eq!(run_dirs_in(&setup.tmpdir).len(), 1);
+    assert_eq!(run.lines(), ["true,true,true"]);
+    assert_eq!(run_dirs_once_cleaned(&setup.tmpdir), Vec::<String>::new());
+}
+
+#[test]
+fn cleanup_removes_the_run_directory_of_a_command_killed_with_sigkill() {
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "fs.writeFileSync(process.env.CODEMODE_RUN_DIR + '/result.txt', 'data');\n\
+         process.kill(process.pid, 'SIGKILL');\n\
+         setTimeout(() => {}, 10000);",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, None, "stderr: {}", run.stderr);
+    assert_eq!(run_dirs_once_cleaned(&setup.tmpdir), Vec::<String>::new());
+}
+
+#[test]
+fn cleanup_survives_the_kill_of_the_whole_process_group_of_the_launcher() {
+    let setup = Setup::new();
+    let extras = Extras {
+        own_process_group: true,
+        ..Extras::default()
+    };
+    let (mut child, _reader, run_dir) = spawn_waiting_node(&setup, "", &extras);
+    assert!(run_dir.exists());
+
+    // SAFETY: kill takes integers only; the launcher leads its own group, whose id is its process id.
+    let killed = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let status = child.wait().expect("wait for the launcher");
+
+    assert_eq!(killed, 0);
+    assert_eq!(status.code(), None);
+    assert_eq!(run_dirs_once_cleaned(&setup.tmpdir), Vec::<String>::new());
+}
+
+#[test]
+fn cleanup_never_leaves_the_directory_of_a_command_that_closes_every_inherited_descriptor() {
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "for (let descriptor = 3; descriptor < 64; descriptor++) {\n\
+           try { fs.closeSync(descriptor); } catch {}\n\
+         }\n\
+         process.exit(0);",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run_dirs_once_cleaned(&setup.tmpdir), Vec::<String>::new());
+    drop(run);
+}
+
+#[test]
+fn cleanup_leaves_a_directory_outside_the_run_directory_when_a_symlink_to_it_was_planted() {
+    let setup = Setup::new();
+    let outside = setup.outside("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("note.txt"), "private").unwrap();
+    let (mut child, _reader, run_dir) = spawn_waiting_node(&setup, "", &Extras::default());
+
+    std::os::unix::fs::symlink(&outside, run_dir.join("link")).unwrap();
+    fs::write(run_dir.join("go"), "").unwrap();
+    let status = child.wait().expect("wait for the launcher");
+
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(run_dirs_once_cleaned(&setup.tmpdir), Vec::<String>::new());
+    assert_eq!(
+        fs::read_to_string(outside.join("note.txt")).unwrap(),
+        "private"
+    );
+}
+
+#[test]
+fn run_directory_refuses_a_symlink_made_by_the_command() {
+    require_landlock("MakeSym");
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "const dir = process.env.CODEMODE_RUN_DIR;\n\
+         out(attempt(() => fs.symlinkSync('/etc/hostname', dir + '/link')));\n\
+         out(fs.lstatSync(dir + '/link', { throwIfNoEntry: false }) !== undefined);",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["EACCES", "false"]);
+}
+
+#[test]
+fn run_directory_refuses_a_fifo_made_by_the_command() {
+    require_landlock("MakeFifo");
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "const result = require('node:child_process').spawnSync('mkfifo', [process.env.CODEMODE_RUN_DIR + '/pipe']);\n\
+         out(result.status !== 0);\n\
+         out(/Permission denied/.test(String(result.stderr)) ? 'Permission denied' : String(result.stderr));",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["true", "Permission denied"]);
+}
+
+#[test]
+fn run_directory_refuses_a_character_device_made_by_the_command() {
+    require_landlock("MakeChar");
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "const result = require('node:child_process').spawnSync('mknod', [process.env.CODEMODE_RUN_DIR + '/device', 'c', '1', '3']);\n\
+         out(result.status !== 0);\n\
+         out(/Permission denied/.test(String(result.stderr)) ? 'Permission denied' : String(result.stderr));",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["true", "Permission denied"]);
+}
+
+#[test]
+fn run_directory_still_allows_a_socket_a_file_and_a_subdirectory() {
+    let setup = Setup::new();
+
+    let run = confined_node(
+        &[],
+        "const net = require('node:net');\n\
+         const dir = process.env.CODEMODE_RUN_DIR;\n\
+         out(attempt(() => fs.mkdirSync(dir + '/sub')));\n\
+         out(attempt(() => fs.writeFileSync(dir + '/sub/file.txt', 'data')));\n\
+         out(attempt(() => fs.rmSync(dir + '/sub/file.txt')));\n\
+         const server = net.createServer();\n\
+         server.on('error', (error) => { out('server:' + error.code); process.exit(0); });\n\
+         server.listen(dir + '/answer.sock', () => { out('listening'); process.exit(0); });",
+        &[],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.lines(), ["ok", "ok", "ok", "listening"]);
+}
+
+/// Fails the test, naming the right, when the running kernel has no Landlock, so a right that cannot be enforced is
+/// never skipped without a word.
+fn require_landlock(right: &str) {
+    assert!(
+        landlock_abi() >= 1,
+        "this kernel offers no Landlock, so the {right} right is not enforced"
+    );
 }
 
 /// The names of the run directories under a temporary directory.

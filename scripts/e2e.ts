@@ -4,7 +4,8 @@
  * permission rules and modes. It spends model tokens; run it once per change to prove.
  * `node scripts/e2e.ts '<scenario name>'` runs that one scenario alone; a name that matches none exits 1 and lists them.
  */
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -125,6 +126,8 @@ type Scenario = {
   seed?: string
   /** The scenario's folder, and a second folder beside it, are made git repositories before the run. */
   repository?: true
+  /** A server is listening on `outside.sock` in the scenario's folder, a Unix socket the script's own process cannot reach, while the run lasts. */
+  outsideSocket?: true
   /** A request in words, in place of the prompt that hands the model the script. */
   ask?: string
   /** The plugin's settings for this run, written under `pluginConfigs`. */
@@ -134,7 +137,7 @@ type Scenario = {
   /** The identifier a script calls; the codemode call judged is the first whose code names it. */
   callsIdentifier?: string
   /** `calls` holds the name of every tool_use block of the run, in order; `results` the text of every tool_result block. */
-  checks: (text: string, file: string, code: string, calls: string[], results: string[], uses: Block[]) => Check[]
+  checks: (text: string, file: string, code: string, calls: string[], results: string[], uses: Block[], run: Run) => Check[]
 }
 
 const read = (file: string): string | undefined => (existsSync(file) ? readFileSync(file, 'utf8') : undefined)
@@ -184,7 +187,44 @@ const LISTS_MCP_TOOL = `text('LISTED: ' + ALL_TOOLS.some(tool => tool.name === '
 /** A second git repository beside the scenario's folder, not inside it: the folder is the session's directory. */
 const otherRepository = (file: string): string => `${dirname(file)}-other`
 
+const OUTSIDE_SOCKET_ANSWER = 'outside-socket-answer-5c1e'
+const outsideSocket = (file: string): string => join(dirname(file), 'outside.sock')
+
+/**
+ * The `pgrep -f` pattern of the Node process of a codemode child of the plugin at `root`. It is anchored at a `node`
+ * command, because the launcher's cleanup helper keeps the launcher's command line, which ends in the same words.
+ */
+export const childPattern = (root: string): string => `^([^ ]*/)?node ${root}/child/[l]aunch[.]mjs$`
+
+/** How many codemode children run, and, only when exactly one does, the text its status shows, each as the script prints it on one line. */
+const CHILD_STATUS = [
+  `const pids = (await tools.Bash({ command: ${JSON.stringify(`pgrep -f '${childPattern(ROOT)}'`)} })).trim().split('\\n').filter(pid => pid !== '')`,
+  `text('CHILD-COUNT: ' + pids.length)`,
+  `const status = pids.length === 1 ? await tools.Bash({ command: 'cat /proc/' + pids[0] + '/status' }) : ''`,
+  `text('CHILD-STATUS: ' + status.split('\\n').filter(row => /^(Seccomp|NoNewPrivs):/.test(row)).join(' ').replace(/\\s+/g, ' '))`,
+]
+
 const SCENARIOS: Scenario[] = [
+  {
+    name: 'confined child',
+    rules: { permissions: { allow: ['Read', 'Bash(echo:*)', 'Bash(curl:*)', 'Bash(pgrep:*)', 'Bash(cat:*)', TOOL] } },
+    outsideSocket: true,
+    script: file =>
+      [
+        `text(await tools.Read({ file_path: ${JSON.stringify(FIXTURE)} }))`,
+        `text(await tools.Bash({ command: 'echo codemode-ok' }))`,
+        `text('OUTSIDE: ' + await tools.Bash({ command: ${JSON.stringify(`curl -s --unix-socket ${outsideSocket(file)} http://localhost/`)} }))`,
+        ...CHILD_STATUS,
+      ].join('\n'),
+    checks: (text, _file, _code, _calls, _results, _uses, run) => [
+      ['confined child: the Read result came back', text.includes(FIXTURE_CONTENT)],
+      ['confined child: the Bash result came back', text.includes('codemode-ok')],
+      ['confined child: a Bash call reached a Unix socket outside the child', text.includes(`OUTSIDE: ${OUTSIDE_SOCKET_ANSWER}`)],
+      ['confined child: exactly one codemode child was found', /CHILD-COUNT: 1(?!\d)/.test(text)],
+      ['confined child: the child showed Seccomp 2 and NoNewPrivs 1', /CHILD-STATUS: .*Seccomp: 2/.test(text) && /CHILD-STATUS: .*NoNewPrivs: 1/.test(text)],
+      ['confined child: no launcher refusal in the run', !run.stderr.includes('codemode-launcher: refused') && !text.includes('codemode refused the script')],
+    ],
+  },
   {
     name: 'rules allow',
     rules: { permissions: { allow: ['Read', 'Write', 'Edit', TOOL] } },
@@ -471,9 +511,28 @@ const SCENARIOS: Scenario[] = [
 
 type Outcome = { name: string; checks: Check[]; run: Run; text: string }
 
+const OUTSIDE_SERVER = `require('node:http').createServer((_request, response) => response.end(${JSON.stringify(OUTSIDE_SOCKET_ANSWER)})).listen(process.argv[1])`
+
+/** Starts a server on a Unix socket and returns it once the socket exists; the caller stops it. */
+function startOutsideServer(socketPath: string): ChildProcess {
+  const server = spawn('node', ['-e', OUTSIDE_SERVER, socketPath], { stdio: 'ignore' })
+  const pause = new Int32Array(new SharedArrayBuffer(4))
+  for (let waited = 0; !existsSync(socketPath) && waited < 5_000; waited += 50) Atomics.wait(pause, 0, 0, 50)
+  return server
+}
+
 function runScenario(scenario: Scenario, scratch: string, index: number): Outcome {
   const folder = mkdtempSync(join(scratch, `scenario-${index}-`))
   const file = join(folder, 'target.txt')
+  const server = scenario.outsideSocket === true ? startOutsideServer(outsideSocket(file)) : undefined
+  try {
+    return runScenarioIn(scenario, folder, file)
+  } finally {
+    server?.kill()
+  }
+}
+
+function runScenarioIn(scenario: Scenario, folder: string, file: string): Outcome {
   if (scenario.seed !== undefined) writeFileSync(file, scenario.seed)
   if (scenario.repository === true) {
     spawnSync('git', ['init', '--quiet', folder], { stdio: 'ignore' })
@@ -498,7 +557,7 @@ function runScenario(scenario: Scenario, scratch: string, index: number): Outcom
     .map(block => resultText(block.content))
   const checks: Check[] = [
     [`${scenario.name}: the ${scenario.resultOf ?? TOOL} tool was called`, called],
-    ...scenario.checks(text, file, code, calls, results, uses),
+    ...scenario.checks(text, file, code, calls, results, uses, run),
   ]
   return { name: scenario.name, checks, run, text }
 }
@@ -548,4 +607,4 @@ function main(only: string | undefined): number {
   }
 }
 
-process.exitCode = main(process.argv[2])
+if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv[2])

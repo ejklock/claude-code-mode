@@ -294,7 +294,8 @@ impl Steps for Launch {
     }
 
     fn close_inherited_descriptors(&mut self) -> Result<(), String> {
-        kernel::close_inherited_descriptors()
+        let kept = self.remover.as_ref().map(Remover::inherited_descriptor);
+        kernel::close_inherited_descriptors(kept)
     }
 
     fn exec(&mut self) -> Result<(), String> {
@@ -322,12 +323,18 @@ impl Steps for Launch {
     }
 }
 
-/// A helper process, started before the confinement, that removes the run directory when the launcher tells it to.
+/// A helper process, started before the confinement, that removes the run directory when the command is over.
 ///
 /// Landlock refuses the removal from the confined process, because removing a directory needs the right on its
-/// parent. The helper is forked twice so that init adopts it; the first child's exit status says whether the second
-/// fork worked, and the helper reports its process id once it has released every descriptor but its pipe ends. It
-/// exits by itself, leaving the directory, when the launcher's exec closes its pipe.
+/// parent. The helper is forked twice so that init adopts it, and it starts a session of its own so that a signal
+/// sent to the launcher's process group does not reach it. The first child's exit status says whether the second
+/// fork worked, and the helper reports its process id once it has released every descriptor but its pipe ends.
+///
+/// The helper holds the read end of a pipe whose write end the launcher keeps open across the exec, so the command
+/// holds it, and so does each process the command passes it to: a shell's children inherit it, while Node marks the
+/// descriptors it was started with close-on-exec, so its children do not. The end of that pipe, which comes when the
+/// last holder is gone however it ended, is the helper's cue to remove the directory tree; a byte on the pipe is the
+/// same cue after a refusal.
 #[derive(Debug)]
 struct Remover {
     command: OwnedFd,
@@ -351,8 +358,8 @@ impl Remover {
             .map_err(|_| "the run directory path contains a NUL byte".to_string())?;
         let (command_read, command_write) = close_on_exec_pipe()?;
         let (done_read, done_write) = close_on_exec_pipe()?;
-        // SAFETY: the launcher has one thread, so the child may go on running. Both children below call only
-        // async-signal-safe functions and end with `_exit`, never returning into the caller.
+        // SAFETY: the launcher has one thread, so no lock can be left held by another one and both children below may
+        // go on running; the helper also allocates. Both end with `_exit`, never returning into the caller.
         let first = unsafe { libc::fork() };
         if first < 0 {
             return Err(format!("fork: {}", std::io::Error::last_os_error()));
@@ -387,6 +394,11 @@ impl Remover {
         })
     }
 
+    /// The write end of the command pipe, which stays open in the command that replaces the launcher.
+    fn inherited_descriptor(&self) -> RawFd {
+        self.command.as_raw_fd()
+    }
+
     /// Tell the helper to remove the directory and wait until it is gone.
     fn remove(self) {
         write_one_byte(self.command.as_raw_fd());
@@ -396,19 +408,23 @@ impl Remover {
     }
 }
 
-/// The body of the helper: release every descriptor but its two pipe ends, report its process id, wait for one byte on
-/// the command pipe, remove the directory when it comes, and exit.
+/// The body of the helper: start a session of its own, release every descriptor but its two pipe ends, report its
+/// process id, wait until a byte arrives on the command pipe or its last write end closes, remove the directory tree
+/// by its path, and exit.
+///
+/// The tree is removed with `remove_dir_all`, which unlinks a symlink the command planted instead of following it.
+/// The launcher has a single thread, so this forked child may allocate.
 fn remove_when_told(command_read: RawFd, done_write: RawFd, path: &CStr) -> ! {
+    // SAFETY: `setsid` takes no arguments; the helper is not a process group leader because it was just forked.
+    unsafe { libc::setsid() };
     close_all_except(command_read, done_write);
     // SAFETY: `getpid` takes no arguments.
     let pid = unsafe { libc::getpid() }.to_ne_bytes();
     // SAFETY: `pid` is a valid buffer of the length given.
     unsafe { libc::write(done_write, pid.as_ptr().cast(), pid.len()) };
     let mut byte = 0u8;
-    if read_one_byte(command_read, &mut byte) == Some(1) {
-        // SAFETY: `path` is a valid NUL-terminated string.
-        unsafe { libc::rmdir(path.as_ptr()) };
-    }
+    let _ = read_one_byte(command_read, &mut byte);
+    let _ = fs::remove_dir_all(Path::new(OsStr::from_bytes(path.to_bytes())));
     // SAFETY: `_exit` ends the helper; the kernel closes its descriptors, which tells the launcher it is done.
     unsafe { libc::_exit(0) }
 }
@@ -545,6 +561,7 @@ const FALLBACK_CLOSE_LIMIT: RawFd = 4096;
 #[cfg(target_os = "linux")]
 mod kernel {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::os::fd::RawFd;
     use std::path::{Path, PathBuf};
 
     use landlock::{
@@ -596,7 +613,7 @@ mod kernel {
         }
         let fd = PathFd::new(run_dir).map_err(|error| format!("{}: {error}", run_dir.display()))?;
         ruleset = ruleset
-            .add_rule(PathBeneath::new(fd, AccessFs::from_all(NEWEST_RIGHTS)))
+            .add_rule(PathBeneath::new(fd, run_dir_rights()))
             .map_err(describe)?;
         let status = ruleset.restrict_self().map_err(describe)?;
         Ok(match status.ruleset {
@@ -604,6 +621,14 @@ mod kernel {
             RulesetStatus::PartiallyEnforced => LandlockStatus::BaseRights,
             RulesetStatus::NotEnforced => LandlockStatus::NotEnforced,
         })
+    }
+
+    /// The rights the command has in its run directory: everything except making a symlink, a FIFO, a block device
+    /// or a character device. A symlink the command made could point the process that connects to the directory's
+    /// socket at a socket elsewhere on the machine.
+    fn run_dir_rights() -> BitFlags<AccessFs> {
+        AccessFs::from_all(NEWEST_RIGHTS)
+            & !(AccessFs::MakeSym | AccessFs::MakeFifo | AccessFs::MakeBlock | AccessFs::MakeChar)
     }
 
     fn read_rights(path: &Path) -> BitFlags<AccessFs> {
@@ -621,8 +646,8 @@ mod kernel {
     }
 
     /// Mark every descriptor from 3 up close-on-exec with one `close_range` call, or one by one from
-    /// `/proc/self/fd` when the kernel lacks the call.
-    pub fn close_inherited_descriptors() -> Result<(), String> {
+    /// `/proc/self/fd` when the kernel lacks the call, then let the one descriptor to keep survive the exec.
+    pub fn close_inherited_descriptors(kept: Option<RawFd>) -> Result<(), String> {
         // SAFETY: close_range takes integers only and touches no memory.
         let result = unsafe {
             libc::syscall(
@@ -632,10 +657,30 @@ mod kernel {
                 CLOSE_RANGE_CLOEXEC,
             )
         };
-        if result == 0 {
-            return Ok(());
+        if result != 0 {
+            mark_each_descriptor()?;
         }
-        mark_each_descriptor()
+        match kept {
+            Some(descriptor) => keep_across_exec(descriptor),
+            None => Ok(()),
+        }
+    }
+
+    /// Clear the close-on-exec flag of one descriptor.
+    fn keep_across_exec(descriptor: RawFd) -> Result<(), String> {
+        // SAFETY: F_GETFD takes an integer only.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+        // SAFETY: F_SETFD takes an integer flag only.
+        let cleared = flags >= 0
+            && unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } == 0;
+        if cleared {
+            Ok(())
+        } else {
+            Err(format!(
+                "descriptor {descriptor}: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
     }
 
     fn mark_each_descriptor() -> Result<(), String> {
@@ -1019,6 +1064,7 @@ mod kernel {
 
 #[cfg(not(target_os = "linux"))]
 mod kernel {
+    use std::os::fd::RawFd;
     use std::path::{Path, PathBuf};
 
     use crate::lifecycle::LandlockStatus;
@@ -1037,7 +1083,7 @@ mod kernel {
         Err(UNSUPPORTED.to_string())
     }
 
-    pub fn close_inherited_descriptors() -> Result<(), String> {
+    pub fn close_inherited_descriptors(_kept: Option<RawFd>) -> Result<(), String> {
         Err(UNSUPPORTED.to_string())
     }
 }
@@ -1203,18 +1249,32 @@ mod tests {
     }
 
     #[test]
-    fn remover_leaves_the_directory_when_the_launcher_goes_on_without_telling_it() {
+    fn remover_removes_the_directory_once_the_last_holder_of_the_command_pipe_is_gone() {
         let scratch = scratch_dir();
         let run_dir = scratch.join("run");
         fs::create_dir(&run_dir).unwrap();
+        fs::create_dir(run_dir.join("sub")).unwrap();
+        fs::write(run_dir.join("sub").join("file"), "data").unwrap();
         let remover = Remover::start(&run_dir, real_fork).unwrap();
+        // SAFETY: F_DUPFD_CLOEXEC on a descriptor this test owns; the copy is another holder of the write end.
+        let holder =
+            unsafe { libc::fcntl(remover.inherited_descriptor(), libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(holder >= 3);
 
         drop(remover);
         std::thread::sleep(std::time::Duration::from_millis(200));
+        let kept_while_held = run_dir.exists();
+        // SAFETY: closing the copy this test made.
+        unsafe { libc::close(holder) };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while run_dir.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
 
         let exists = run_dir.exists();
         fs::remove_dir_all(&scratch).unwrap();
-        assert!(exists);
+        assert!(kept_while_held);
+        assert!(!exists);
     }
 
     #[test]

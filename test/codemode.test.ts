@@ -2,12 +2,14 @@ import type { On } from 'claude-code'
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
-import { CALL_LIMIT, CLOSING_GRACE_MS, CallLedger, CodemodeBridge, thrownOutcome } from '../hooks/bridge.ts'
+import { CALL_LIMIT, CLOSING_GRACE_MS, CallLedger, CodemodeBridge, LineSplitter, thrownOutcome } from '../hooks/bridge.ts'
 import type { BridgeHost, TmpdirState } from '../hooks/bridge.ts'
+import { LauncherCache, isRunSocketPath, readLauncherEnvironment, saveOutputFile } from '../hooks/launcher.ts'
 import { exposureSync } from '../hooks/expose.ts'
 import { readExposure } from '../hooks/exposure.ts'
 import { DESCRIPTION_CAP, EXPOSED_DOCS, GUIDELINE, codeDescription, describeCodemode, toolDocs } from '../hooks/describe.ts'
 import type { ToolDoc } from '../hooks/describe.ts'
+import { OUTPUT_BUDGET } from '../shared/budget.ts'
 import { ANSWER_PATH, EXPOSED_TOOLS } from '../shared/protocol.ts'
 import type { CodemodeRun } from '../types/index.d.ts'
 
@@ -37,8 +39,29 @@ type Plan = {
   bashText?: (command: string) => string
   /** What the Bash tool answers for the mod's `printenv TMPDIR` read, whole, or a throw; absent, `bashText` answers it. */
   printenv?: () => Record<string, unknown>
+  /** What `uname -s` prints on the stand-in host; absent, a Mac, where the child is not confined. */
+  platform?: string
+  /** The files the host reports as executable files. */
+  executables?: readonly string[]
+  /** The host's environment variables, by name. */
+  hostEnv?: Record<string, string>
+  /** Where `$.fs.stat` says a path lands; absent, the path itself. */
+  realPath?: (path: string) => string | undefined
+  /** `mktemp` exits with a failure. */
+  mktempFails?: boolean
+  /** The reason `$.fs.write` is refused with. */
+  writeFails?: string
+  /** How many spawns, from the first, fail to start. */
+  spawnFailures?: number
 }
-type Post = { url: string; socketPath: string | undefined; body: Record<string, unknown> }
+/** An answer the mod posted: `body` without the run's token, which `token` holds. */
+type Post = { url: string; socketPath: string | undefined; body: Record<string, unknown>; token: unknown }
+
+/** The answer in a posted body, without the token every body carries; the token has its own tests. */
+function answerOf(posted: string | undefined): Record<string, unknown> {
+  const { token: _token, ...answer } = JSON.parse(posted ?? '{}') as Record<string, unknown>
+  return answer
+}
 
 type StandIn = {
   checks: { tool: string; input: Record<string, unknown> }[]
@@ -46,6 +69,45 @@ type StandIn = {
   spawned: { argv: readonly string[]; input: string | undefined }[]
   toolsSeen: string[]
   bashInputs: Record<string, unknown>[]
+  /** What the mod wrote to a file, by path. */
+  written: Record<string, string>
+  /** Every command the mod ran on the host, by argument vector. */
+  commands: (readonly string[])[]
+}
+
+const PLUGIN_VERSION = '0.15.0'
+const SAVED_DIRECTORY = '/stand-in/codemode-output-AbC123'
+
+const processResult = (stdout: string, exitCode = 0) => ({
+  value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+})
+
+/**
+ * Stands in for the host the mod asks about itself: the platform, the files it may run, the environment, the plugin's
+ * manifest and the place an over-long output is saved. Only the kit's own process and file calls are answered.
+ */
+function standInHost(on: On, plan: Plan, written: Record<string, string>, commands: (readonly string[])[]): void {
+  on('process.run', (_$, e) => {
+    const [command, ...rest] = e.argv
+    commands.push(e.argv)
+    if (command === 'uname') return processResult(plan.platform ?? 'Darwin\n')
+    if (command === 'test') return processResult('', plan.executables?.includes(rest.at(-1) ?? '') === true ? 0 : 1)
+    if (command === 'mktemp') return plan.mktempFails === true ? processResult('', 1) : processResult(`${SAVED_DIRECTORY}\n`)
+    return processResult('', 127)
+  })
+  on('env.get', (_$, e) => ({ value: plan.hostEnv?.[e.name] }))
+  on('fs.read', (_$, e) => {
+    if (e.path.endsWith('/.claude-plugin/plugin.json')) return { value: JSON.stringify({ version: PLUGIN_VERSION }) }
+    return { deny: `no stand-in file ${e.path}` }
+  })
+  on('fs.write', (_$, e) => {
+    if (plan.writeFails !== undefined) return { deny: plan.writeFails }
+    written[e.path] = e.text
+    return { value: undefined }
+  })
+  on('fs.stat', (_$, e) => ({
+    value: { kind: 'other' as const, size: 0, mtimeMs: 0, isLink: false, realPath: plan.realPath?.(e.path) ?? e.path },
+  }))
 }
 
 /** Stands in for the socket the answers are POSTed to: it records each answer and wakes whoever waits for that many. */
@@ -55,7 +117,8 @@ function standInPosts(on: On, refused: boolean, posts: Post[], waiters: { count:
     posts.push({
       url: e.url,
       socketPath: e.init?.socketPath,
-      body: JSON.parse(e.init?.body ?? '{}') as Record<string, unknown>,
+      body: answerOf(e.init?.body),
+      token: (JSON.parse(e.init?.body ?? '{}') as { token?: unknown }).token,
     })
     for (const waiter of waiters) if (posts.length >= waiter.count) waiter.release()
     return { value: { status: 204, ok: true, headers: {}, text: '' } }
@@ -81,7 +144,8 @@ function standInCheck(on: On, verdict: Plan['verdict'], asked: StandIn['checks']
  * process) and for the engine's tools; it tests the mod's logic alone.
  */
 function standIn(on: On, plan: Plan): StandIn {
-  const stand: StandIn = { checks: [], posts: [], spawned: [], toolsSeen: [], bashInputs: [] }
+  const stand: StandIn = { checks: [], posts: [], spawned: [], toolsSeen: [], bashInputs: [], written: {}, commands: [] }
+  standInHost(on, plan, stand.written, stand.commands)
   standInCheck(on, plan.verdict, stand.checks, plan.readsTmpdir === true)
   const waiters: { count: number; release: () => void }[] = []
   const arrived = (count: number): Promise<void> =>
@@ -93,6 +157,7 @@ function standIn(on: On, plan: Plan): StandIn {
 
   on('process.spawn', async function* (_$, e) {
     stand.spawned.push({ argv: e.argv, input: e.input })
+    if (stand.spawned.length <= (plan.spawnFailures ?? 0)) throw new Error(`spawn ${e.argv[0]} ENOENT`)
     for (const piece of plan.pieces) {
       if (typeof piece === 'string') yield { stream: 'stdout' as const, text: piece }
       else await arrived(piece.waitForPosts)
@@ -340,7 +405,7 @@ describe('the engine verdict before a nested call', () => {
       },
       listTools: async () => [],
       post: async (_url, init) => {
-        answers.push(JSON.parse(init.body ?? '{}') as Record<string, unknown>)
+        answers.push(answerOf(init.body))
         release()
         return { status: 204, ok: true, headers: {}, text: '' }
       },
@@ -1446,7 +1511,7 @@ describe('a done nested call whose tool ran read-only', () => {
           : { result: 'unused', isError: true as const, text: 'disk full', isReadOnly: true as const },
       listTools: async () => [],
       post: async (_url: string, init: { body?: string }) => {
-        posted.push((JSON.parse(init.body ?? '{}') as { id: number }).id)
+        posted.push((answerOf(init.body) as { id: number }).id)
         if (posted.length === 2) release()
         return { status: 204, ok: true, headers: {}, text: '' }
       },
@@ -1951,7 +2016,7 @@ describe('a script deadline that passes during a WebFetch call', () => {
       },
       listTools: async () => [],
       post: async (_url: string, init: { body?: string }) => {
-        posts.push(JSON.parse(init.body ?? '{}') as Record<string, unknown>)
+        posts.push(answerOf(init.body))
         wake()
         return { status: 204, ok: true, headers: {}, text: '' }
       },
@@ -2156,7 +2221,7 @@ describe('the question a nested call with an ask verdict raises', () => {
       },
       listTools: async () => [],
       post: async (_url, init) => {
-        progress.posts.push(JSON.parse(init.body ?? '{}') as Record<string, unknown>)
+        progress.posts.push(answerOf(init.body))
         progress.wake()
         return { status: 204, ok: true, headers: {}, text: '' }
       },
@@ -2690,7 +2755,7 @@ describe('a nested git -C to the directory the session runs in', () => {
       ...(ask === undefined ? {} : { ask }),
       listTools: async () => [],
       post: async (_url, init) => {
-        seen.answers.push(JSON.parse(init.body ?? '{}') as Record<string, unknown>)
+        seen.answers.push(answerOf(init.body))
         release()
         return { status: 204, ok: true, headers: {}, text: '' }
       },
@@ -3432,7 +3497,7 @@ describe('a call to an MCP tool that is not in the run list', () => {
       },
       listTools: () => readList(options, result, runClosed),
       post: async (_url, init) => {
-        result.posts.push(JSON.parse(init.body ?? '{}') as Record<string, unknown>)
+        result.posts.push(answerOf(init.body))
         return { status: 204, ok: true, headers: {}, text: '' }
       },
       publish: async () => undefined,
@@ -3703,5 +3768,1151 @@ describe('a call to a hidden MCP tool from a script', () => {
     expect(stand.checks.filter(check => check.tool === ECHO.name)).toEqual([])
     expect(mcp.inputs).toEqual([])
     expect(reply.deny).toContain(`#1 ${ECHO.name} {"text":"hi"} — denied: ${neverListed(ECHO.name).slice(0, LEDGER_DETAIL_PREFIX)}`)
+  })
+})
+
+const HOME = '/home/owner'
+const PLUGIN_ROOT = '/plugin'
+const PINNED_LAUNCHER = `${HOME}/.local/share/codemode-launcher/${PLUGIN_VERSION}/codemode-launcher`
+const LOCAL_LAUNCHER = `${PLUGIN_ROOT}/launcher/target/release/codemode-launcher`
+const RUN_SOCKET = '/tmp/codemode-run-aB3dE9/bridge.sock'
+const confinedListening = line({ type: 'listening', socketPath: RUN_SOCKET })
+const REFUSED_ON_KERNEL ='codemode-launcher: refused: landlock is not supported by this kernel\n'
+
+type ConfinedPlan = {
+  /** What `uname -s` prints; absent, `Linux`. */
+  uname?: string
+  /** The exit code of `uname -s`; absent, 0. */
+  unameExit?: number
+  /** `uname -s` cannot start. */
+  unameThrows?: boolean
+  xdgDataHome?: string
+  home?: string
+  version?: string
+  /** The files that are executable files; every other path is missing or not executable. */
+  executable?: readonly string[]
+  pluginRoot?: string
+  nodeCommand?: string
+  pieces?: string[]
+  exit?: number
+  stderr?: string
+  /** `false` gives a host with no launcher lookup at all. */
+  confined?: boolean
+  save?: (whole: string) => Promise<string>
+  /** The `TMPDIR` the host reads; absent, none is set. */
+  temporaryDirectory?: string
+  /** Where `$.fs.stat` says a path lands; absent, the path itself. */
+  realPath?: (path: string) => string | undefined
+  /** The spawn itself fails to start with this code, as when the launcher file is gone or may not be run. */
+  spawnFails?: 'ENOENT' | 'EACCES'
+  /** The child's stream fails after its first piece. */
+  streamFails?: boolean
+  /** Every answer POST is rejected with a reason that quotes the posted body. */
+  postQuotesBody?: boolean
+  /** Shares the platform and launcher kept by an earlier run of the same session. */
+  cache?: LauncherCache
+}
+
+type ConfinedResult = {
+  outcome: Awaited<ReturnType<CodemodeBridge['run']>>
+  spawned: { argv: readonly string[]; input: string | undefined }[]
+  /** Every path the host was asked whether it is an executable file, in order. */
+  probed: string[]
+  /** How many times `uname -s` ran. */
+  unames: number
+  /** The answers the bridge POSTed, with the socket each went to. */
+  posts: { socketPath: string | undefined; body: string }[]
+  /** Every value of the runs the transcript draws from, as JSON, in the order published. */
+  published: string[]
+  /** Every path the host was asked to resolve, in order. */
+  resolved: string[]
+}
+
+/** Runs one script through the bridge over a typed host whose child, platform and files are the plan's. */
+async function runConfined(plan: ConfinedPlan): Promise<ConfinedResult> {
+  return (await confinedSession(plan)).run()
+}
+
+/** A host that keeps its launcher lookup between runs, as a session does; each `run` is one script. */
+async function confinedSession(plan: ConfinedPlan): Promise<{ run: () => Promise<ConfinedResult> }> {
+  const cache = plan.cache ?? new LauncherCache()
+  const spawned: ConfinedResult['spawned'] = []
+  const probed: string[] = []
+  const posts: ConfinedResult['posts'] = []
+  const published: string[] = []
+  const resolved: string[] = []
+  let runs: CodemodeRun[] = []
+  const counts = { unames: 0 }
+  const pieces = plan.pieces ?? [plan.confined === false ? listening : confinedListening, done('ok')]
+  const pluginRoot = plan.pluginRoot ?? PLUGIN_ROOT
+  const host: BridgeHost = {
+    pluginRoot,
+    nodeCommand: plan.nodeCommand ?? 'node',
+    spawn: (async function* (request: { argv: readonly string[]; input?: string }) {
+      spawned.push({ argv: request.argv, input: request.input })
+      if (plan.spawnFails !== undefined) throw new Error(`spawn ${request.argv[0]} ${plan.spawnFails}`)
+      for (const piece of pieces) {
+        yield { stream: 'stdout' as const, text: piece }
+        if (plan.streamFails === true) throw new Error('the pipe broke')
+      }
+      if (plan.stderr !== undefined) yield { stream: 'stderr' as const, text: plan.stderr }
+      return { code: plan.exit ?? 0, signal: null }
+    }) as unknown as BridgeHost['spawn'],
+    checkTool: async () => ({ decision: 'allow' as const }),
+    cwd: async () => '/work',
+    callTool: async () => ({ result: 'unused', text: '' }) as Awaited<ReturnType<BridgeHost['callTool']>>,
+    listTools: async () => [],
+    post: async (_url, init) => {
+      posts.push({ socketPath: init.socketPath, body: String(init.body) })
+      if (plan.postQuotesBody === true) throw new Error(`the request ${String(init.body)} was not delivered`)
+      return { status: 204, ok: true, headers: {}, text: '' }
+    },
+    publish: async change => {
+      runs = change(runs)
+      published.push(JSON.stringify(runs))
+    },
+    now: async () => 1_000,
+    sleep: async () => undefined,
+    ...(plan.confined === false ? {} : { launcher: planLauncher(plan, { cache, pluginRoot, probed, resolved, counts }) }),
+    ...(plan.save === undefined ? {} : { saveOutput: plan.save }),
+  }
+  return {
+    run: async () => {
+      const outcome = await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
+      return { outcome, spawned, probed, unames: counts.unames, posts, published, resolved }
+    },
+  }
+}
+
+/** The launcher side of a stand-in host: the plan's `uname`, files, `TMPDIR` and resolved paths behind a session's cache. */
+function planLauncher(
+  plan: ConfinedPlan,
+  shared: { cache: LauncherCache; pluginRoot: string; probed: string[]; resolved: string[]; counts: { unames: number } },
+): NonNullable<BridgeHost['launcher']> {
+  const { cache, pluginRoot, probed, resolved, counts } = shared
+  const realPath = async (path: string): Promise<string | undefined> => {
+    resolved.push(path)
+    return plan.realPath === undefined ? path : plan.realPath(path)
+  }
+  return {
+    lookUp: () =>
+      cache.lookUp({
+        pluginRoot,
+        readers: {
+          uname: async () => {
+            counts.unames += 1
+            if (plan.unameThrows === true) throw new Error('spawn uname ENOENT')
+            return { exitCode: plan.unameExit ?? 0, stdout: plan.uname ?? 'Linux\n' }
+          },
+          xdgDataHome: async () => plan.xdgDataHome,
+          home: async () => ('home' in plan ? plan.home : HOME),
+          manifest: async () => JSON.stringify({ version: 'version' in plan ? plan.version : PLUGIN_VERSION }),
+        },
+        isExecutable: async (path: string) => {
+          probed.push(path)
+          return plan.executable?.includes(path) === true
+        },
+      }),
+    forget: () => cache.forgetLauncher(),
+    temporaryDirectory: () => cache.temporaryDirectory({ read: async () => plan.temporaryDirectory, realPath }),
+    realPath,
+  }
+}
+
+const errorOf = (outcome: { ok: boolean; error?: string }): string => outcome.error ?? ''
+
+describe('the child starts through the launcher on Linux', () => {
+  test('the argv is the launcher, the plugin root to read, the separator, the node command and the child entry', async () => {
+    const { outcome, spawned } = await runConfined({ executable: [LOCAL_LAUNCHER], nodeCommand: '/opt/node/bin/node' })
+    expect(outcome.ok).toBe(true)
+    expect(spawned.map(request => request.argv)).toEqual([
+      [LOCAL_LAUNCHER, '--read', PLUGIN_ROOT, '--', '/opt/node/bin/node', `${PLUGIN_ROOT}/child/launch.mjs`],
+    ])
+  })
+
+  test('a plugin root with spaces, reached through a link, is one argument as written', async () => {
+    const pluginRoot = '/links/the plugin (v2)'
+    const local = `${pluginRoot}/launcher/target/release/codemode-launcher`
+    const { spawned } = await runConfined({ pluginRoot, executable: [local] })
+    expect(spawned[0]?.argv).toEqual([local, '--read', pluginRoot, '--', 'node', `${pluginRoot}/child/launch.mjs`])
+  })
+
+  test('on a Mac the argv is the node command and the child entry, and no launcher is looked for', async () => {
+    const { outcome, spawned, probed } = await runConfined({ uname: 'Darwin\n' })
+    expect(outcome.ok).toBe(true)
+    expect(spawned.map(request => request.argv)).toEqual([['node', `${PLUGIN_ROOT}/child/launch.mjs`]])
+    expect(probed).toEqual([])
+  })
+
+  test('a host with no launcher lookup spawns the node command alone', async () => {
+    const { spawned } = await runConfined({ confined: false })
+    expect(spawned[0]?.argv).toEqual(['node', `${PLUGIN_ROOT}/child/launch.mjs`])
+  })
+
+  test('the run request still reaches the child on standard input', async () => {
+    const { spawned } = await runConfined({ executable: [LOCAL_LAUNCHER] })
+    expect(JSON.parse(spawned[0]?.input ?? '{}').code).toBe('the script')
+  })
+})
+
+describe('the launcher lookup', () => {
+  test('the pinned release is used even when a local build exists', async () => {
+    const { spawned } = await runConfined({ executable: [PINNED_LAUNCHER, LOCAL_LAUNCHER] })
+    expect(spawned[0]?.argv[0]).toBe(PINNED_LAUNCHER)
+  })
+
+  test('the local build is used when only it exists', async () => {
+    const { spawned } = await runConfined({ executable: [LOCAL_LAUNCHER] })
+    expect(spawned[0]?.argv[0]).toBe(LOCAL_LAUNCHER)
+  })
+
+  test('a pinned path that is not an executable file is skipped like a missing one', async () => {
+    const { spawned, probed } = await runConfined({ executable: [LOCAL_LAUNCHER] })
+    expect(probed).toEqual([PINNED_LAUNCHER, LOCAL_LAUNCHER])
+    expect(spawned[0]?.argv[0]).toBe(LOCAL_LAUNCHER)
+  })
+
+  test('an absolute XDG_DATA_HOME holds the pinned path', async () => {
+    const pinned = `/data/codemode-launcher/${PLUGIN_VERSION}/codemode-launcher`
+    const { spawned } = await runConfined({ xdgDataHome: '/data', executable: [pinned, LOCAL_LAUNCHER] })
+    expect(spawned[0]?.argv[0]).toBe(pinned)
+  })
+
+  for (const [name, xdgDataHome] of [
+    ['unset', undefined],
+    ['empty', ''],
+    ['relative', 'relative/data'],
+  ] as const) {
+    test(`an XDG_DATA_HOME that is ${name} is ignored and the pinned path is under HOME`, async () => {
+      const { probed } = await runConfined({ xdgDataHome, executable: [LOCAL_LAUNCHER] })
+      expect(probed[0]).toBe(PINNED_LAUNCHER)
+    })
+  }
+
+  test('without HOME and XDG_DATA_HOME only the local build is looked for', async () => {
+    const { spawned, probed } = await runConfined({ home: undefined, executable: [LOCAL_LAUNCHER] })
+    expect(probed).toEqual([LOCAL_LAUNCHER])
+    expect(spawned[0]?.argv[0]).toBe(LOCAL_LAUNCHER)
+  })
+
+  test('without the plugin version only the local build is looked for', async () => {
+    const { probed } = await runConfined({ version: undefined, executable: [LOCAL_LAUNCHER] })
+    expect(probed).toEqual([LOCAL_LAUNCHER])
+  })
+})
+
+describe('a run with no launcher or a refusing one', () => {
+  test('with neither path present no child starts and the error names both paths and how to install', async () => {
+    const { outcome, spawned } = await runConfined({})
+    expect(spawned).toEqual([])
+    expect(outcome.ok).toBe(false)
+    const error = errorOf(outcome as { ok: boolean; error?: string })
+    expect(error).toContain('refused')
+    expect(error).toContain(PINNED_LAUNCHER)
+    expect(error).toContain(LOCAL_LAUNCHER)
+    expect(error).toContain(`cargo build --release --locked --manifest-path ${PLUGIN_ROOT}/launcher/Cargo.toml`)
+  })
+
+  test('an exit 125 with the launcher refusal line names the confinement and carries its reason', async () => {
+    const { outcome } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      pieces: [],
+      exit: 125,
+      stderr: REFUSED_ON_KERNEL,
+    })
+    expect(outcome).toEqual({
+      ok: false,
+      error:
+        'codemode refused the script: the confinement could not be applied: landlock is not supported by this kernel',
+    })
+  })
+
+  test('an exit 125 with nothing on standard error gives the same line with an unknown reason', async () => {
+    const { outcome } = await runConfined({ executable: [LOCAL_LAUNCHER], pieces: [], exit: 125 })
+    expect(outcome).toEqual({
+      ok: false,
+      error: 'codemode refused the script: the confinement could not be applied: unknown reason',
+    })
+  })
+
+  test('any other exit code without a closing line keeps the plain text', async () => {
+    const { outcome } = await runConfined({ executable: [LOCAL_LAUNCHER], pieces: [], exit: 3, stderr: 'node: crashed' })
+    expect(outcome).toEqual({ ok: false, error: 'the codemode child exited with code 3 without a closing line\nnode: crashed' })
+  })
+
+  test('an exit 125 on a Mac is not read as a confinement refusal', async () => {
+    const { outcome } = await runConfined({ uname: 'Darwin\n', pieces: [], exit: 125, stderr: REFUSED_ON_KERNEL })
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('exited with code 125 without a closing line')
+  })
+
+  test('a lookup that throws refuses the run and says why', async () => {
+    const host = {
+      pluginRoot: PLUGIN_ROOT,
+      nodeCommand: 'node',
+      spawn: (() => {
+        throw new Error('must not start')
+      }) as unknown as BridgeHost['spawn'],
+      launcher: {
+        lookUp: async () => {
+          throw new Error('the environment is unreadable')
+        },
+        forget: () => undefined,
+        temporaryDirectory: async () => ({ written: '/tmp', real: '/tmp' }),
+        realPath: async (path: string) => path,
+      },
+      checkTool: async () => ({ decision: 'allow' as const }),
+      cwd: async () => '/work',
+      callTool: async () => ({ result: 'unused' }),
+      listTools: async () => [],
+      post: async () => ({ status: 204, ok: true, headers: {}, text: '' }),
+      publish: async () => undefined,
+      now: async () => 1_000,
+      sleep: async () => undefined,
+    }
+    const outcome = await new CodemodeBridge(host as never, 1_000).run('the script', 'run-1')
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('the environment is unreadable')
+  })
+})
+
+describe('the socket a confined child may announce', () => {
+  const SHAPES: [string, string, string | undefined, boolean][] = [
+    ['the exact shape under /tmp', RUN_SOCKET, undefined, true],
+    ['the exact shape under an absolute TMPDIR', '/var/tmp/codemode-run-aB3dE9/bridge.sock', '/var/tmp', true],
+    ['the exact shape under a TMPDIR with a trailing slash', '/var/tmp/codemode-run-aB3dE9/bridge.sock', '/var/tmp/', true],
+    ['the exact shape under /tmp when TMPDIR is relative', RUN_SOCKET, 'relative/tmp', true],
+    ['the exact shape under /tmp when TMPDIR is empty', RUN_SOCKET, '', true],
+    ['a socket of the session bus', '/run/user/1000/bus', undefined, false],
+    ['an abstract name that starts with a NUL byte', '\0codemode-run-aB3dE9/bridge.sock', undefined, false],
+    ['an abstract name that starts with @', '@codemode-run-aB3dE9/bridge.sock', undefined, false],
+    ['a path that climbs out of a run directory', '/tmp/codemode-run-x/../other/bridge.sock', undefined, false],
+    ['a path that climbs out of a well-formed run directory', '/tmp/codemode-run-aB3dE9/../codemode-run-aB3dE9/bridge.sock', undefined, false],
+    ['a socket one folder below the run directory', '/tmp/codemode-run-abc123/sub/bridge.sock', undefined, false],
+    ['a run directory name with five characters', '/tmp/codemode-run-aB3dE/bridge.sock', undefined, false],
+    ['a run directory name with seven characters', '/tmp/codemode-run-aB3dE90/bridge.sock', undefined, false],
+    ['another socket name in the run directory', '/tmp/codemode-run-aB3dE9/other.sock', undefined, false],
+    ['a run directory under another temporary directory', RUN_SOCKET, '/var/tmp', false],
+    ['a run directory one level below the temporary directory', '/tmp/inner/codemode-run-aB3dE9/bridge.sock', undefined, false],
+    ['a sibling named like the prefix', '/tmp/xcodemode-run-aB3dE9/bridge.sock', undefined, false],
+    ['a name with a slash where a character belongs', '/tmp/codemode-run-aB/dE9/bridge.sock', undefined, false],
+    ['an empty path', '', undefined, false],
+  ]
+  for (const [name, socketPath, temporary, accepted] of SHAPES) {
+    test(`${accepted ? 'accepts' : 'refuses'} ${name}`, () => {
+      expect(isRunSocketPath(socketPath, temporary)).toBe(accepted)
+    })
+  }
+
+  test('a run that announces the exact shape, resolved to itself, is served and answers on that socket', async () => {
+    const { outcome, posts } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      pieces: [confinedListening, line({ type: 'call', id: 1, tool: 'Read', input: { file_path: '/a' } }), done('ok')],
+    })
+    expect(outcome).toEqual({ ok: true, output: 'ok' })
+    expect(posts.map(post => post.socketPath)).toEqual([RUN_SOCKET])
+  })
+
+  test('a run that announces a socket outside a run directory ends with an error that names it, and nothing is posted', async () => {
+    const outside = '/run/user/1000/bus'
+    const { outcome, posts, spawned } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      pieces: [line({ type: 'listening', socketPath: outside }), line({ type: 'call', id: 1, tool: 'Read', input: { file_path: '/a' } }), done('ok')],
+    })
+    expect(spawned).toHaveLength(1)
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain(outside)
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('refused')
+    expect(posts).toEqual([])
+  })
+
+  test('an abstract socket name is refused and named without its raw NUL byte', async () => {
+    const { outcome, posts } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      pieces: [line({ type: 'listening', socketPath: '\0bridge' }), line({ type: 'call', id: 1, tool: 'Read', input: {} })],
+    })
+    const error = errorOf(outcome as { ok: boolean; error?: string })
+    expect(error).toContain('\\u0000bridge')
+    expect(error).not.toContain('\0')
+    expect(posts).toEqual([])
+  })
+
+  test('a socket that resolves elsewhere, as a symlink does, is refused and nothing is posted', async () => {
+    const { outcome, posts } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      realPath: () => '/run/user/1000/bus',
+      pieces: [confinedListening, line({ type: 'call', id: 1, tool: 'Read', input: { file_path: '/a' } }), done('ok')],
+    })
+    const error = errorOf(outcome as { ok: boolean; error?: string })
+    expect(error).toContain(RUN_SOCKET)
+    expect(error).toContain('refused')
+    expect(posts).toEqual([])
+  })
+
+  test('a socket that resolves to nothing is refused', async () => {
+    const { outcome, posts } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      realPath: () => undefined,
+      pieces: [confinedListening, line({ type: 'call', id: 1, tool: 'Read', input: { file_path: '/a' } })],
+    })
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain(RUN_SOCKET)
+    expect(posts).toEqual([])
+  })
+
+  test('the run directory is looked for under the host temporary directory', async () => {
+    const socket = '/scratch/codemode-run-aB3dE9/bridge.sock'
+    const accepted = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      temporaryDirectory: '/scratch',
+      pieces: [line({ type: 'listening', socketPath: socket }), done('ok')],
+    })
+    expect(accepted.outcome).toEqual({ ok: true, output: 'ok' })
+    const refused = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      temporaryDirectory: '/scratch',
+      pieces: [confinedListening, done('ok')],
+    })
+    expect(errorOf(refused.outcome as { ok: boolean; error?: string })).toContain(RUN_SOCKET)
+  })
+
+  test('an unconfined run on a Mac keeps the socket it announces, whatever its path', async () => {
+    const { outcome, posts } = await runConfined({
+      uname: 'Darwin\n',
+      pieces: [line({ type: 'listening', socketPath: '/var/folders/x/bridge.sock' }), line({ type: 'call', id: 1, tool: 'Read', input: { file_path: '/a' } }), done('ok')],
+    })
+    expect(outcome).toEqual({ ok: true, output: 'ok' })
+    expect(posts.map(post => post.socketPath)).toEqual(['/var/folders/x/bridge.sock'])
+  })
+})
+
+describe('the platform and the launcher are probed once per session', () => {
+  test('two Linux runs make one platform probe and one lookup', async () => {
+    const session = await confinedSession({ executable: [LOCAL_LAUNCHER] })
+    const first = await session.run()
+    expect(first.unames).toBe(1)
+    expect(first.probed).toEqual([PINNED_LAUNCHER, LOCAL_LAUNCHER])
+    const second = await session.run()
+    expect(second.unames).toBe(1)
+    expect(second.probed).toEqual([PINNED_LAUNCHER, LOCAL_LAUNCHER])
+    expect(second.spawned.map(request => request.argv[0])).toEqual([LOCAL_LAUNCHER, LOCAL_LAUNCHER])
+  })
+
+  test('two runs on a Mac make one platform probe and look for no launcher', async () => {
+    const session = await confinedSession({ uname: 'Darwin\n' })
+    await session.run()
+    const second = await session.run()
+    expect(second.unames).toBe(1)
+    expect(second.probed).toEqual([])
+    expect(second.spawned.map(request => request.argv)).toEqual([
+      ['node', `${PLUGIN_ROOT}/child/launch.mjs`],
+      ['node', `${PLUGIN_ROOT}/child/launch.mjs`],
+    ])
+  })
+
+  test('a launcher found later in the session is picked up on the next run, with no new platform probe', async () => {
+    const executable: string[] = []
+    const session = await confinedSession({ executable })
+    const first = await session.run()
+    expect(first.spawned).toEqual([])
+    expect(errorOf(first.outcome as { ok: boolean; error?: string })).toContain(PINNED_LAUNCHER)
+    executable.push(LOCAL_LAUNCHER)
+    const second = await session.run()
+    expect(second.unames).toBe(1)
+    expect(second.spawned.map(request => request.argv[0])).toEqual([LOCAL_LAUNCHER])
+    expect(second.outcome).toEqual({ ok: true, output: 'ok' })
+  })
+
+  test('a cached launcher that was deleted makes the spawn fail and the run is refused, not run unconfined', async () => {
+    const cache = new LauncherCache()
+    await (await confinedSession({ executable: [LOCAL_LAUNCHER], cache })).run()
+    const gone = await confinedSession({ executable: [], spawnFails: 'ENOENT', cache })
+    const refused = await gone.run()
+    expect(refused.outcome.ok).toBe(false)
+    expect(errorOf(refused.outcome as { ok: boolean; error?: string })).toContain('ENOENT')
+    expect(refused.spawned.map(request => request.argv[0])).toEqual([LOCAL_LAUNCHER])
+    expect(refused.probed).toEqual([])
+  })
+
+  for (const [name, plan] of [
+    ['printing Windows_NT', { uname: 'Windows_NT\n' }],
+    ['printing nothing', { uname: '' }],
+    ['printing Linux with a failing exit code', { uname: 'Linux\n', unameExit: 1 }],
+    ['printing a name that only starts like Linux', { uname: 'Linuxish\n' }],
+    ['failing to start', { unameThrows: true }],
+  ] as const) {
+    test(`a platform probe ${name} refuses the run, starts no child and is asked again on the next run`, async () => {
+      const session = await confinedSession({ ...plan, executable: [LOCAL_LAUNCHER] })
+      const first = await session.run()
+      const second = await session.run()
+      expect(first.spawned).toEqual([])
+      expect(second.spawned).toEqual([])
+      expect(second.unames).toBe(2)
+      expect(second.probed).toEqual([])
+      expect(first.outcome.ok).toBe(false)
+    })
+  }
+
+  test('the refusal names what the probe printed', async () => {
+    const { outcome } = await runConfined({ uname: 'Windows_NT\n', executable: [LOCAL_LAUNCHER] })
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('"Windows_NT"')
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('uname -s')
+  })
+
+  test('the refusal of a probe that printed nothing says so', async () => {
+    const { outcome } = await runConfined({ uname: '', executable: [LOCAL_LAUNCHER] })
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('printed ""')
+  })
+
+  test('the refusal of a probe that failed to start carries the cause', async () => {
+    const { outcome } = await runConfined({ unameThrows: true, executable: [LOCAL_LAUNCHER] })
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('spawn uname ENOENT')
+  })
+
+  for (const [name, version] of [
+    ['one that climbs out of the folder', '../x'],
+    ['an empty one', ''],
+    ['one with a slash', '1.0/x'],
+    ['one that starts with a dot', '.hidden'],
+    ['one with a space', '1 0'],
+  ] as const) {
+    test(`a plugin version that is ${name} names no pinned path`, async () => {
+      const environment = await readLauncherEnvironment({
+        xdgDataHome: async () => undefined,
+        home: async () => HOME,
+        manifest: async () => JSON.stringify({ version }),
+      })
+      expect(environment.version).toBeUndefined()
+    })
+  }
+
+  test('a plugin version such as 1.2.3-rc.1+build is kept', async () => {
+    const environment = await readLauncherEnvironment({
+      xdgDataHome: async () => undefined,
+      home: async () => HOME,
+      manifest: async () => JSON.stringify({ version: '1.2.3-rc.1+build' }),
+    })
+    expect(environment.version).toBe('1.2.3-rc.1+build')
+  })
+})
+
+describe('the output file of an output past the budget', () => {
+  type Ran = { argv: readonly string[] }
+  const host = (options: { mktemp?: 'fails' | 'throws'; write?: 'rejects' } = {}) => {
+    const ran: Ran[] = []
+    const written: { path: string; text: string }[] = []
+    return {
+      ran,
+      written,
+      run: async (argv: readonly string[]) => {
+        ran.push({ argv })
+        if (options.mktemp === 'throws') throw new Error('spawn mktemp ENOENT')
+        if (options.mktemp === 'fails') return { exitCode: 1, stdout: '', stderr: 'mktemp: failed to create directory\n' }
+        return { exitCode: 0, stdout: `${SAVED_DIRECTORY}\n`, stderr: '' }
+      },
+      write: async (path: string, text: string) => {
+        if (options.write === 'rejects') throw new Error('write refused')
+        written.push({ path, text })
+      },
+    }
+  }
+
+  test('makes a private folder from the template under an absolute TMPDIR and writes the whole output in it', async () => {
+    const stand = host()
+    const path = await saveOutputFile('the whole output', '/scratch', stand)
+    expect(stand.ran.map(call => call.argv)).toEqual([['mktemp', '-d', '/scratch/codemode-output-XXXXXX']])
+    expect(path).toBe(`${SAVED_DIRECTORY}/output.txt`)
+    expect(stand.written).toEqual([{ path: `${SAVED_DIRECTORY}/output.txt`, text: 'the whole output' }])
+  })
+
+  for (const [name, temporary, template] of [
+    ['an unset TMPDIR', undefined, '/tmp/codemode-output-XXXXXX'],
+    ['an empty TMPDIR', '', '/tmp/codemode-output-XXXXXX'],
+    ['a relative TMPDIR', 'relative/tmp', '/tmp/codemode-output-XXXXXX'],
+    ['a TMPDIR with a trailing slash', '/scratch/', '/scratch/codemode-output-XXXXXX'],
+  ] as const) {
+    test(`uses ${template} for ${name}`, async () => {
+      const stand = host()
+      await saveOutputFile('x', temporary, stand)
+      expect(stand.ran.map(call => call.argv)).toEqual([['mktemp', '-d', template]])
+    })
+  }
+
+  test('a failing mktemp rejects with its own message and writes nothing', async () => {
+    const stand = host({ mktemp: 'fails' })
+    await expect(saveOutputFile('x', '/scratch', stand)).rejects.toThrow('mktemp: failed to create directory')
+    expect(stand.written).toEqual([])
+  })
+
+  test('a mktemp that prints nothing on failure rejects with a message that names it', async () => {
+    const stand = host()
+    stand.run = async () => ({ exitCode: 1, stdout: '', stderr: '' })
+    await expect(saveOutputFile('x', '/scratch', stand)).rejects.toThrow('mktemp failed')
+  })
+
+  test('a mktemp that cannot start rejects with the cause', async () => {
+    await expect(saveOutputFile('x', '/scratch', host({ mktemp: 'throws' }))).rejects.toThrow('spawn mktemp ENOENT')
+  })
+
+  test('a write the engine rejects rejects with its reason', async () => {
+    await expect(saveOutputFile('x', '/scratch', host({ write: 'rejects' }))).rejects.toThrow('write refused')
+  })
+
+  test('an output of exactly 4 MiB is written; one byte more is too large and nothing is made', async () => {
+    const limit = 4 * 1024 * 1024
+    const fits = host()
+    await saveOutputFile('x'.repeat(limit), '/scratch', fits)
+    expect(fits.written).toHaveLength(1)
+    const over = host()
+    await expect(saveOutputFile('x'.repeat(limit + 1), '/scratch', over)).rejects.toThrow('too large to save')
+    expect(over.ran).toEqual([])
+    expect(over.written).toEqual([])
+  })
+
+  test('the size is counted in bytes: a text of 2-byte characters whose length is under 4 MiB can be too large', async () => {
+    const limit = 4 * 1024 * 1024
+    const stand = host()
+    await expect(saveOutputFile('é'.repeat(limit / 2 + 1), '/scratch', stand)).rejects.toThrow('too large to save')
+    const fits = host()
+    await saveOutputFile('é'.repeat(limit / 2), '/scratch', fits)
+    expect(fits.written).toHaveLength(1)
+  })
+
+  test('through the bridge, a failure leaves the marker that says the output could not be saved, with the reason', async () => {
+    const whole = 'a'.repeat(OUTPUT_BUDGET + 10)
+    const { outcome } = await runConfined({
+      confined: false,
+      pieces: [listening, done(whole)],
+      save: text => saveOutputFile(text, '/scratch', host({ mktemp: 'fails' })),
+    })
+    expect(outcome.ok && outcome.output).toContain('the whole output could not be saved: mktemp: failed to create directory')
+  })
+
+  test('through the bridge, an output over 4 MiB leaves the marker that says it was too large to save', async () => {
+    const whole = 'a'.repeat(4 * 1024 * 1024 + 1)
+    const { outcome } = await runConfined({
+      confined: false,
+      pieces: [listening, done(whole)],
+      save: text => saveOutputFile(text, '/scratch', host()),
+    })
+    expect(outcome.ok && outcome.output).toContain('could not be saved: the whole output is over 4 MiB, too large to save')
+  })
+})
+
+describe('the splitter of the child output lines', () => {
+  const run = (pieces: string[]): string[] => {
+    const splitter = new LineSplitter()
+    return pieces.flatMap(piece => splitter.push(piece))
+  }
+
+  test('a line that spans chunks is returned whole once its newline arrives', () => {
+    expect(run(['{"a":', '1}', '\n'])).toEqual(['{"a":1}'])
+  })
+
+  test('several lines in one chunk come out in order', () => {
+    expect(run(['one\ntwo\nthree\n'])).toEqual(['one', 'two', 'three'])
+  })
+
+  test('a trailing piece with no newline waits for the next chunk', () => {
+    const splitter = new LineSplitter()
+    expect(splitter.push('one\ntw')).toEqual(['one'])
+    expect(splitter.push('o\n')).toEqual(['two'])
+  })
+
+  test('a trailing piece with no newline is never returned on its own', () => {
+    expect(run(['one\ntw'])).toEqual(['one'])
+  })
+
+  test('an empty chunk changes nothing', () => {
+    const splitter = new LineSplitter()
+    expect(splitter.push('par')).toEqual([])
+    expect(splitter.push('')).toEqual([])
+    expect(splitter.push('t\n')).toEqual(['part'])
+  })
+
+  test('blank and whitespace-only lines are dropped', () => {
+    expect(run(['\n  \nreal\n\r\n'])).toEqual(['real'])
+  })
+
+  test('a chunk that ends exactly at a newline leaves nothing pending', () => {
+    const splitter = new LineSplitter()
+    expect(splitter.push('a\n')).toEqual(['a'])
+    expect(splitter.push('b\n')).toEqual(['b'])
+  })
+
+  test('a line of 32 MiB fed in 64 KiB chunks is split in linear time', () => {
+    const chunk = 'x'.repeat(64 * 1024)
+    const count = (32 * 1024 * 1024) / chunk.length
+    const splitter = new LineSplitter()
+    const started = performance.now()
+    let lines: string[] = []
+    for (let index = 0; index < count; index += 1) lines = splitter.push(chunk)
+    lines = splitter.push('\n')
+    const elapsed = performance.now() - started
+    expect(lines).toHaveLength(1)
+    expect(lines[0]?.length).toBe(32 * 1024 * 1024)
+    expect(elapsed).toBeLessThan(2000)
+  })
+})
+
+describe('an output past the budget', () => {
+  const letters = (length: number): string =>
+    Array.from({ length }, (_unused, index) => String.fromCharCode(97 + (index % 26))).join('')
+  const HALF = OUTPUT_BUDGET / 2
+  const markerFor = (removed: number, path: string): string =>
+    `[… ${removed} characters removed; the whole output is in ${path} — Read it with offset and limit, or search it]`
+
+  test('one character past the budget returns the head, the marker and the tail, and saves the whole output', async () => {
+    const whole = letters(OUTPUT_BUDGET + 1)
+    const saved: string[] = []
+    const { outcome } = await runConfined({
+      pieces: [listening, done(whole)],
+      confined: false,
+      save: async text => {
+        saved.push(text)
+        return '/saved/output.txt'
+      },
+    })
+    expect(outcome).toEqual({
+      ok: true,
+      output: `${whole.slice(0, HALF)}\n${markerFor(1, '/saved/output.txt')}\n${whole.slice(whole.length - HALF)}`,
+    })
+    expect(saved).toEqual([whole])
+  })
+
+  test('exactly the budget returns the output whole and saves nothing', async () => {
+    const whole = letters(OUTPUT_BUDGET)
+    const saved: string[] = []
+    const { outcome } = await runConfined({
+      pieces: [listening, done(whole)],
+      confined: false,
+      save: async text => {
+        saved.push(text)
+        return '/saved/output.txt'
+      },
+    })
+    expect(outcome).toEqual({ ok: true, output: whole })
+    expect(saved).toEqual([])
+  })
+
+  test('a save that fails keeps the marker that says the output could not be saved', async () => {
+    const whole = letters(OUTPUT_BUDGET + 10)
+    const { outcome } = await runConfined({
+      pieces: [listening, done(whole)],
+      confined: false,
+      save: async () => {
+        throw new Error('disk full')
+      },
+    })
+    expect(outcome).toEqual({
+      ok: true,
+      output: `${whole.slice(0, HALF)}\n[… 10 characters removed; the whole output could not be saved: disk full]\n${whole.slice(whole.length - HALF)}`,
+    })
+  })
+
+  test('a host with no place to save keeps the marker that says the output could not be saved', async () => {
+    const { outcome } = await runConfined({ pieces: [listening, done(letters(OUTPUT_BUDGET + 1))], confined: false })
+    expect(outcome.ok && outcome.output).toContain('the whole output could not be saved')
+  })
+
+  test('a cut between the halves of a surrogate pair keeps both halves out of the text', async () => {
+    const whole = `${letters(HALF - 1)}😀${letters(OUTPUT_BUDGET)}`
+    const { outcome } = await runConfined({
+      pieces: [listening, done(whole)],
+      confined: false,
+      save: async () => '/saved/output.txt',
+    })
+    const output = outcome.ok ? outcome.output : ''
+    expect(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(output)).toBe(false)
+    expect(output.startsWith(`${letters(HALF - 1)}\n[…`)).toBe(true)
+  })
+
+  test('the output a failed script printed before it failed is cut the same way', async () => {
+    const whole = letters(OUTPUT_BUDGET + 1)
+    const { outcome } = await runConfined({
+      pieces: [listening, failedDone('boom', whole)],
+      confined: false,
+      save: async () => '/saved/output.txt',
+    })
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain(markerFor(1, '/saved/output.txt'))
+  })
+})
+
+/** Where paths land on a stand-in host: repeated and trailing slashes folded, then the first link that leads there followed. */
+const landsThrough =
+  (links: Record<string, string>) =>
+  (path: string): string => {
+    const folded = path.replace(/\/{2,}/g, '/').replace(/(.)\/$/, '$1')
+    const link = Object.keys(links).find(from => folded === from || folded.startsWith(`${from}/`))
+    return link === undefined ? folded : `${links[link]}${folded.slice(link.length)}`
+  }
+
+const socketUnder = (directory: string): string => `${directory}/codemode-run-aB3dE9/bridge.sock`
+
+const asksThroughSocket = (socketPath: string): string[] => [
+  line({ type: 'listening', socketPath }),
+  call(1, 'Read', { file_path: '/a' }),
+  done('ok'),
+]
+
+describe('the socket check against the resolved TMPDIR', () => {
+  test('a TMPDIR that is a symbolic link is accepted, and the answer goes where the socket lands', async () => {
+    const { outcome, posts } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      temporaryDirectory: '/link',
+      realPath: landsThrough({ '/link': '/real' }),
+      pieces: asksThroughSocket(socketUnder('/link')),
+    })
+    expect(outcome).toEqual({ ok: true, output: 'ok' })
+    expect(posts.map(post => post.socketPath)).toEqual([socketUnder('/real')])
+  })
+
+  for (const written of ['//scratch', '/scratch/', '/scratch//', '//scratch//']) {
+    test(`a TMPDIR written as ${written} is accepted`, async () => {
+      const { outcome, posts } = await runConfined({
+        executable: [LOCAL_LAUNCHER],
+        temporaryDirectory: written,
+        realPath: landsThrough({}),
+        pieces: asksThroughSocket(socketUnder('/scratch')),
+      })
+      expect(outcome).toEqual({ ok: true, output: 'ok' })
+      expect(posts).toHaveLength(1)
+    })
+  }
+
+  const refusals: [string, Partial<ConfinedPlan>, string, string][] = [
+    ['a socket outside the real TMPDIR', { temporaryDirectory: '/link', realPath: landsThrough({ '/link': '/real' }) }, socketUnder('/tmp'), '"/link"'],
+    [
+      'a socket under the link that lands outside the real TMPDIR',
+      { temporaryDirectory: '/link', realPath: landsThrough({ [socketUnder('/link')]: socketUnder('/elsewhere'), '/link': '/real' }) },
+      socketUnder('/link'),
+      '"/link"',
+    ],
+    ['a socket of another service', { temporaryDirectory: '/scratch' }, '/run/user/1000/bus', '"/scratch"'],
+    ['a socket that resolves to nothing', { temporaryDirectory: '/scratch', realPath: path => (path === '/scratch' ? path : undefined) }, socketUnder('/scratch'), '"/scratch"'],
+    [
+      'a socket that cannot be looked at',
+      {
+        temporaryDirectory: '/scratch',
+        realPath: path => {
+          if (path === '/scratch') return path
+          throw new Error('ENOENT')
+        },
+      },
+      socketUnder('/scratch'),
+      '"/scratch"',
+    ],
+    ['a TMPDIR that leads nowhere', { temporaryDirectory: '/gone', realPath: path => (path === '/gone' ? undefined : path) }, socketUnder('/gone'), '"/gone"'],
+    [
+      'a TMPDIR that cannot be looked at',
+      {
+        temporaryDirectory: '/gone',
+        realPath: path => {
+          if (path === '/gone') throw new Error('ENOENT')
+          return path
+        },
+      },
+      socketUnder('/gone'),
+      '"/gone"',
+    ],
+    ['a socket elsewhere with no TMPDIR set', {}, '/var/tmp/codemode-run-aB3dE9/bridge.sock', '"/tmp"'],
+  ]
+  for (const [name, plan, socketPath, temporary] of refusals) {
+    test(`${name} is refused with a line naming the announced path and TMPDIR, and nothing is posted`, async () => {
+      const { outcome, posts } = await runConfined({ ...plan, executable: [LOCAL_LAUNCHER], pieces: asksThroughSocket(socketPath) })
+      const error = errorOf(outcome as { ok: boolean; error?: string })
+      expect(outcome.ok).toBe(false)
+      expect(error).toContain('refused')
+      expect(error).toContain(JSON.stringify(socketPath))
+      expect(error).toContain(`TMPDIR ${temporary}`)
+      expect(posts).toEqual([])
+    })
+  }
+
+  test('a socket is refused even when the script asked for nothing', async () => {
+    const { outcome } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      pieces: [line({ type: 'listening', socketPath: '/run/user/1000/bus' }), done('ok')],
+    })
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('/run/user/1000/bus')
+  })
+
+  test('TMPDIR is resolved once for the runs of one session', async () => {
+    const session = await confinedSession({ executable: [LOCAL_LAUNCHER], temporaryDirectory: '/scratch', pieces: asksThroughSocket(socketUnder('/scratch')) })
+    await session.run()
+    const second = await session.run()
+    expect(second.outcome).toEqual({ ok: true, output: 'ok' })
+    expect(second.resolved.filter(path => path === '/scratch')).toHaveLength(1)
+  })
+
+  test('a TMPDIR that could not be resolved is resolved again by the next run', async () => {
+    let reachable = false
+    const session = await confinedSession({
+      executable: [LOCAL_LAUNCHER],
+      temporaryDirectory: '/scratch',
+      realPath: path => (path === '/scratch' && !reachable ? undefined : path),
+      pieces: asksThroughSocket(socketUnder('/scratch')),
+    })
+    expect((await session.run()).outcome.ok).toBe(false)
+    reachable = true
+    expect((await session.run()).outcome).toEqual({ ok: true, output: 'ok' })
+  })
+})
+
+describe('a confined child that cannot start', () => {
+  for (const code of ['ENOENT', 'EACCES'] as const) {
+    test(`a spawn failing with ${code} refuses the run with that error, and the next run looks the launcher up again`, async () => {
+      const executable = [LOCAL_LAUNCHER]
+      const plan: ConfinedPlan = { executable }
+      const session = await confinedSession(plan)
+      await session.run()
+      plan.spawnFails = code
+      executable.length = 0
+      const failed = await session.run()
+      expect(errorOf(failed.outcome as { ok: boolean; error?: string })).toContain(code)
+      const probedBefore = failed.probed.length
+      const spawnedBefore = failed.spawned.length
+      const next = await session.run()
+      expect(errorOf(next.outcome as { ok: boolean; error?: string })).toContain('the confinement launcher is not installed')
+      expect(next.probed.length).toBeGreaterThan(probedBefore)
+      expect(next.spawned).toHaveLength(spawnedBefore)
+      expect(next.unames).toBe(1)
+    })
+  }
+
+  test('a launcher that starts and refuses with exit 125 stays kept', async () => {
+    const session = await confinedSession({ executable: [LOCAL_LAUNCHER], pieces: [], exit: 125, stderr: REFUSED_ON_KERNEL })
+    await session.run()
+    const second = await session.run()
+    expect(second.probed).toEqual([PINNED_LAUNCHER, LOCAL_LAUNCHER])
+  })
+
+  test('a stream that fails after the child started keeps the launcher', async () => {
+    const session = await confinedSession({ executable: [LOCAL_LAUNCHER], streamFails: true })
+    expect((await session.run()).outcome.ok).toBe(false)
+    const second = await session.run()
+    expect(second.probed).toEqual([PINNED_LAUNCHER, LOCAL_LAUNCHER])
+  })
+})
+
+const tokenOf = (input: string | undefined): string => String((JSON.parse(input ?? '{}') as { token?: unknown }).token)
+
+describe('the token of a run', () => {
+  const askingRead = asksThroughSocket(RUN_SOCKET)
+
+  test('is 32 lowercase hex characters on standard input, differs between runs and comes back with every answer', async () => {
+    const session = await confinedSession({ executable: [LOCAL_LAUNCHER], pieces: askingRead })
+    await session.run()
+    const { spawned, posts } = await session.run()
+    const tokens = spawned.map(request => tokenOf(request.input))
+    for (const token of tokens) expect(token).toMatch(/^[0-9a-f]{32}$/)
+    expect(new Set(tokens).size).toBe(2)
+    expect(posts.map(post => (JSON.parse(post.body) as { token?: unknown }).token)).toEqual(tokens)
+    for (const [index, request] of spawned.entries()) expect(request.argv.join(' ')).not.toContain(tokens[index])
+  })
+
+  test('is in no output and no transcript', async () => {
+    const { outcome, spawned, published } = await runConfined({ executable: [LOCAL_LAUNCHER], pieces: askingRead })
+    const token = tokenOf(spawned[0]?.input)
+    expect(token).toMatch(/^[0-9a-f]{32}$/)
+    expect(outcome).toEqual({ ok: true, output: 'ok' })
+    expect(published.length).toBeGreaterThan(0)
+    expect(published.join('')).not.toContain(token)
+  })
+
+  test('is in no error line, even when the transport quotes the posted answer', async () => {
+    const { outcome, spawned } = await runConfined({ executable: [LOCAL_LAUNCHER], pieces: askingRead, postQuotesBody: true })
+    const token = tokenOf(spawned[0]?.input)
+    expect(token).toMatch(/^[0-9a-f]{32}$/)
+    const error = errorOf(outcome as { ok: boolean; error?: string })
+    expect(error).toContain('could not reach the child')
+    expect(error).not.toContain(token)
+  })
+})
+
+describe('the launcher and the output file through the registered hook', () => {
+  /** Starts the session, which forgets what an earlier session learned of the platform and the launcher. */
+  const newSession = async ($: Engine, on: On): Promise<void> => {
+    standInRegistration(on, () => [])
+    await startSession($)
+  }
+
+  test('on Linux the child is spawned through the launcher found by the host', async ($, on) => {
+    const stand = standIn(on, {
+      pieces: [confinedListening, done('ok')],
+      platform: 'Linux\n',
+      hostEnv: { HOME },
+      executables: [PINNED_LAUNCHER],
+    })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(reply.result).toBe('ok')
+    const argv = stand.spawned[0]?.argv ?? []
+    const entry = argv.at(-1) ?? ''
+    const root = entry.replace(/\/child\/launch\.mjs$/, '')
+    expect(entry).not.toBe(root)
+    expect(argv).toEqual([PINNED_LAUNCHER, '--read', root, '--', 'node', entry])
+  })
+
+  test('on a Mac the child is spawned as before', async ($, on) => {
+    const stand = standIn(on, { pieces: [listening, done('ok')], platform: 'Darwin\n', hostEnv: { HOME } })
+    await newSession($, on)
+    await callCodemode($)
+    const argv = stand.spawned[0]?.argv ?? []
+    expect(argv).toEqual(['node', argv.at(-1)])
+    expect(argv.at(-1)).toMatch(/\/child\/launch\.mjs$/)
+  })
+
+  test('on Linux with no launcher the run is refused and no child starts', async ($, on) => {
+    const stand = standIn(on, { pieces: [confinedListening, done('ok')], platform: 'Linux\n', hostEnv: { HOME } })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(stand.spawned).toEqual([])
+    expect(reply.deny).toContain(PINNED_LAUNCHER)
+  })
+
+  test('the host removes no run directory: the launcher does', async ($, on) => {
+    const socket = '/scratch/codemode-run-aB3dE9/bridge.sock'
+    const stand = standIn(on, {
+      pieces: [line({ type: 'listening', socketPath: socket }), done('ok')],
+      platform: 'Linux\n',
+      hostEnv: { HOME, TMPDIR: '/scratch' },
+      executables: [PINNED_LAUNCHER],
+    })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(reply.result).toBe('ok')
+    expect(stand.commands.filter(command => command[0] === 'rmdir' || command[0] === 'rm')).toEqual([])
+  })
+
+  test('a socket the engine resolves to another path is refused through $.fs.stat, and nothing is posted', async ($, on) => {
+    const socket = '/scratch/codemode-run-aB3dE9/bridge.sock'
+    const stand = standIn(on, {
+      pieces: [line({ type: 'listening', socketPath: socket }), call(1, 'Read', { file_path: '/a' }), done('ok')],
+      platform: 'Linux\n',
+      hostEnv: { HOME, TMPDIR: '/scratch' },
+      executables: [PINNED_LAUNCHER],
+      realPath: () => '/run/user/1000/bus',
+    })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(reply.deny).toContain(socket)
+    expect(stand.posts).toEqual([])
+    expect(stand.toolsSeen).toEqual([])
+  })
+
+  test('a socket outside the host temporary directory is refused', async ($, on) => {
+    const stand = standIn(on, {
+      pieces: [line({ type: 'listening', socketPath: '/home/owner/codemode-run-aB3dE9/bridge.sock' }), done('ok')],
+      platform: 'Linux\n',
+      hostEnv: { HOME, TMPDIR: '/scratch' },
+      executables: [PINNED_LAUNCHER],
+    })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(reply.deny).toContain('/home/owner/codemode-run-aB3dE9/bridge.sock')
+    expect(stand.posts).toEqual([])
+  })
+
+  test('a symlinked TMPDIR is accepted through $.fs.stat, which resolves it once for the session', async ($, on) => {
+    const asked: string[] = []
+    const stand = standIn(on, {
+      pieces: asksThroughSocket(socketUnder('/link')),
+      platform: 'Linux\n',
+      hostEnv: { HOME, TMPDIR: '/link' },
+      executables: [PINNED_LAUNCHER],
+      realPath: path => {
+        asked.push(path)
+        return landsThrough({ '/link': '/real' })(path)
+      },
+    })
+    await newSession($, on)
+    await callCodemode($)
+    const reply = await callCodemode($)
+    expect(reply.result).toBe('ok')
+    expect(stand.posts.map(post => post.socketPath)).toEqual([socketUnder('/real'), socketUnder('/real')])
+    expect(asked.filter(path => path === '/link')).toHaveLength(1)
+  })
+
+  test('a spawn that cannot start makes the next run look the launcher up again', async ($, on) => {
+    const stand = standIn(on, {
+      pieces: [confinedListening, done('ok')],
+      platform: 'Linux\n',
+      hostEnv: { HOME },
+      executables: [PINNED_LAUNCHER],
+      spawnFailures: 1,
+    })
+    await newSession($, on)
+    const refused = await callCodemode($)
+    expect(refused.deny).toContain('could not run')
+    const reply = await callCodemode($)
+    expect(reply.result).toBe('ok')
+    expect(stand.commands.filter(command => command[0] === 'test')).toHaveLength(2)
+  })
+
+  test('each run sends its own token with its answers', async ($, on) => {
+    const stand = standIn(on, {
+      pieces: [listening, call(1, 'Read', { file_path: '/a' }), done('ok')],
+    })
+    await callCodemode($)
+    await callCodemode($)
+    const tokens = stand.spawned.map(request => tokenOf(request.input))
+    for (const token of tokens) expect(token).toMatch(/^[0-9a-f]{32}$/)
+    expect(new Set(tokens).size).toBe(2)
+    expect(stand.posts.map(post => post.token)).toEqual(tokens)
+  })
+
+  test('two Linux runs of one session make one uname and one launcher probe', async ($, on) => {
+    const stand = standIn(on, {
+      pieces: [confinedListening, done('ok')],
+      platform: 'Linux\n',
+      hostEnv: { HOME },
+      executables: [PINNED_LAUNCHER],
+    })
+    await newSession($, on)
+    await callCodemode($)
+    await callCodemode($)
+    expect(stand.commands.filter(command => command[0] === 'uname')).toEqual([['uname', '-s']])
+    expect(stand.commands.filter(command => command[0] === 'test')).toHaveLength(1)
+    expect(stand.spawned).toHaveLength(2)
+  })
+
+  test('a new session probes the platform and the launcher again', async ($, on) => {
+    const stand = standIn(on, {
+      pieces: [confinedListening, done('ok')],
+      platform: 'Linux\n',
+      hostEnv: { HOME },
+      executables: [PINNED_LAUNCHER],
+    })
+    await newSession($, on)
+    await callCodemode($)
+    await startSession($)
+    await callCodemode($)
+    expect(stand.commands.filter(command => command[0] === 'uname')).toHaveLength(2)
+    expect(stand.commands.filter(command => command[0] === 'test')).toHaveLength(2)
+  })
+
+  test('an output past the budget is written to a private folder the host made, in full', async ($, on) => {
+    const whole = 'x'.repeat(OUTPUT_BUDGET + 5)
+    const stand = standIn(on, { pieces: [listening, done(whole)], hostEnv: { TMPDIR: '/scratch' } })
+    const reply = await callCodemode($)
+    expect(stand.commands.filter(command => command[0] === 'mktemp')).toEqual([['mktemp', '-d', '/scratch/codemode-output-XXXXXX']])
+    expect(stand.written).toEqual({ [`${SAVED_DIRECTORY}/output.txt`]: whole })
+    expect(reply.result).toContain(`the whole output is in ${SAVED_DIRECTORY}/output.txt`)
+  })
+
+  test('an output past the budget with no TMPDIR is saved under /tmp', async ($, on) => {
+    const stand = standIn(on, { pieces: [listening, done('x'.repeat(OUTPUT_BUDGET + 5))] })
+    await callCodemode($)
+    expect(stand.commands.filter(command => command[0] === 'mktemp')).toEqual([['mktemp', '-d', '/tmp/codemode-output-XXXXXX']])
+  })
+
+  test('a mktemp that fails leaves the marker that says the output could not be saved', async ($, on) => {
+    standIn(on, { pieces: [listening, done('x'.repeat(OUTPUT_BUDGET + 5))], mktempFails: true })
+    const reply = await callCodemode($)
+    expect(reply.result).toContain('the whole output could not be saved: mktemp failed')
+  })
+
+  test('a write the engine refuses leaves the marker with its reason', async ($, on) => {
+    standIn(on, { pieces: [listening, done('x'.repeat(OUTPUT_BUDGET + 5))], writeFails: 'the write is over the limit' })
+    const reply = await callCodemode($)
+    expect(reply.result).toContain('the whole output could not be saved')
+    expect(reply.result).toContain('the write is over the limit')
   })
 })

@@ -5,6 +5,7 @@ import { CodemodeBridge } from './bridge.ts'
 import type { TmpdirState } from './bridge.ts'
 import { BASH_NOTE, GUIDELINE, codeDescription, describeCodemode } from './describe.ts'
 import { exposureSync, registerExposure, withoutHidden } from './expose.ts'
+import { LauncherCache, isExecutableFile, saveOutputFile } from './launcher.ts'
 import { readExposure } from './exposure.ts'
 import { readNodeCommand } from './node-command.ts'
 import { registerRender } from './render.tsx'
@@ -54,10 +55,14 @@ export const register: Register = (on, options) => {
   const visibleTools = async (list: ListTools): Promise<ToolInfo[]> => withoutHidden(exposure, await list())
   // Lost on a hot reload, which costs one more registration of the same text.
   let registeredText: string | undefined
+  // What the session learned of the platform and the launcher, replaced at each session start, so a run after the
+  // first spawns no probe. Lost on a hot reload, which costs one more probe.
+  let sessionLauncher = new LauncherCache()
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     sessionTmpdir = { kind: 'unasked' }
+    sessionLauncher = new LauncherCache()
     const codeText = (await readCodeText(() => visibleTools(() => $.tool.list()))) ?? codeDescription()
     await $.tool.register({ name: TOOL_NAME, description: describeCodemode(), inputSchema: inputSchemaWith(codeText) })
     registeredText = codeText
@@ -94,11 +99,33 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: TOOL_ID }, async ($, e) => {
     if (typeof e.code !== 'string') return { deny: 'codemode needs a `code` string.' }
+    const realPath = async (path: string) => (await $.fs.stat(path, { resolve: true })).realPath
     const bridge = new CodemodeBridge(
       {
         pluginRoot: $.plugin.root,
         nodeCommand,
         spawn: request => $.process.spawn(request),
+        launcher: {
+          lookUp: () =>
+            sessionLauncher.lookUp({
+              pluginRoot: $.plugin.root,
+              readers: {
+                uname: () => $.process.run(['uname', '-s']),
+                xdgDataHome: () => $.env.get('XDG_DATA_HOME'),
+                home: () => $.env.get('HOME'),
+                manifest: () => $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`),
+              },
+              isExecutable: isExecutableFile(argv => $.process.run(argv)),
+            }),
+          forget: () => sessionLauncher.forgetLauncher(),
+          temporaryDirectory: () => sessionLauncher.temporaryDirectory({ read: () => $.env.get('TMPDIR'), realPath }),
+          realPath,
+        },
+        saveOutput: async whole =>
+          saveOutputFile(whole, await $.env.get('TMPDIR'), {
+            run: argv => $.process.run(argv),
+            write: (path, text) => $.fs.write(path, text),
+          }),
         checkTool: input => $.tool.check(input),
         cwd: () => $.session.cwd(),
         ...(askDialog ? { ask: (question: string, choices: readonly string[]) => $.ui.ask(question, choices) } : {}),

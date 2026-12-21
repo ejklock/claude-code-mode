@@ -234,10 +234,15 @@ export function scriptWithTmpdir(code: string, tmpdir: string | undefined): stri
   return `${head};${assignment}${code.slice(head.length)}`
 }
 
+// A run's token: 16 random bytes in lowercase hex.
+const RUN_TOKEN = /^[0-9a-f]{32}$/
+
 /** What the mod writes to the child's standard input. */
 export type RunRequest = {
   code: string
   timeoutMs: number
+  /** This run's secret: the child accepts an answer only with it. */
+  token: string
   /** Absent means none; the parser always fills it. */
   mcpTools?: McpTool[]
   /** The Bash tool's temporary directory, when the session has let the mod read it; absent otherwise. */
@@ -251,10 +256,13 @@ export type ChildMessage =
   | { type: 'done'; ok: true; output: string }
   | { type: 'done'; ok: false; error: string; output: string }
 
-/** The body of a POST from the mod: how the nested call `id` ended. */
-export type CallAnswer =
+/** How the nested call `id` ended. */
+export type CallResult =
   | { id: number; ok: true; text: string }
   | { id: number; ok: false; error: string }
+
+/** The body of a POST from the mod: a call's result under the token of the run it belongs to. */
+export type CallAnswer = CallResult & { token: string }
 
 type Json = Record<string, unknown>
 
@@ -272,14 +280,16 @@ export function isExposedTool(name: string): name is ExposedTool {
   return (EXPOSED_TOOLS as readonly string[]).includes(name)
 }
 
+const isRunToken = (value: unknown): value is string => typeof value === 'string' && RUN_TOKEN.test(value)
+
 export function parseRunRequest(text: string): (Required<Omit<RunRequest, 'tmpdir'>> & Pick<RunRequest, 'tmpdir'>) | undefined {
   const json = parseJson(text)
-  const isValid = json !== undefined && typeof json.code === 'string' && typeof json.timeoutMs === 'number'
-  if (!isValid) return undefined
+  if (json === undefined || typeof json.code !== 'string' || typeof json.timeoutMs !== 'number') return undefined
+  const { code, timeoutMs, token } = json
   const mcpTools = parseMcpTools(json.mcpTools)
   const isTmpdirValid = json.tmpdir === undefined || isTmpdir(json.tmpdir)
-  if (mcpTools === undefined || !isTmpdirValid) return undefined
-  const request = { code: json.code as string, timeoutMs: json.timeoutMs as number, mcpTools }
+  if (!isRunToken(token) || mcpTools === undefined || !isTmpdirValid) return undefined
+  const request = { code, timeoutMs, token, mcpTools }
   return isTmpdir(json.tmpdir) ? { ...request, tmpdir: json.tmpdir } : request
 }
 
@@ -323,10 +333,22 @@ function parseDone(json: Json): ChildMessage | undefined {
   return undefined
 }
 
-export function parseCallAnswer(text: string): CallAnswer | undefined {
+/**
+ * The result a POSTed body carries and the token it came under. A body with no token, or one that is not a string, is
+ * still a result: the child answers it as a wrong token, not as a malformed body.
+ *
+ * @param {string} text - The body of the POST.
+ * @returns {{ result: CallResult; token: string | undefined } | undefined} The result and its token, or `undefined` for a body that holds no result.
+ */
+export function parseCallAnswer(text: string): { result: CallResult; token: string | undefined } | undefined {
   const json = parseJson(text)
   if (json === undefined || typeof json.id !== 'number') return undefined
-  if (json.ok === true && typeof json.text === 'string') return { id: json.id, ok: true, text: json.text }
-  if (json.ok === false && typeof json.error === 'string') return { id: json.id, ok: false, error: json.error }
+  const result = parseCallResult(json.id, json)
+  return result === undefined ? undefined : { result, token: typeof json.token === 'string' ? json.token : undefined }
+}
+
+function parseCallResult(id: number, json: Json): CallResult | undefined {
+  if (json.ok === true && typeof json.text === 'string') return { id, ok: true, text: json.text }
+  if (json.ok === false && typeof json.error === 'string') return { id, ok: false, error: json.error }
   return undefined
 }

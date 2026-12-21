@@ -7,8 +7,14 @@
  * the total-over-fixed difference shown beside it for sizes too small to span.
  *
  *   node scripts/overhead.ts --runs 7
+ *
+ * With `--launcher PATH` every run starts through the confinement launcher, the way the bridge starts the child on
+ * Linux, so the same sizes can be measured with and without it.
+ *
+ *   node scripts/overhead.ts --runs 7 --launcher launcher/target/release/codemode-launcher
  */
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { performance } from 'node:perf_hooks'
@@ -17,6 +23,7 @@ import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
+import { confinedArgv } from '../hooks/launcher.ts'
 import { ANSWER_PATH, parseChildMessage } from '../shared/protocol.ts'
 import type { CallAnswer, ChildMessage } from '../shared/protocol.ts'
 
@@ -88,6 +95,9 @@ function scriptOf(calls: number): string {
   return `for (let i = 0; i < ${calls}; i = i + 1) { await tools.Read({ file_path: '/codemode-overhead' }) }\ntext('${EXPECTED_OUTPUT}')`
 }
 
+/** The token each measured run is given, as the bridge gives each run one. */
+const newRunToken = (): string => randomBytes(16).toString('hex')
+
 function postAnswer(socketPath: string, answer: CallAnswer): Promise<void> {
   return new Promise((resolve, reject) => {
     const req = request({ socketPath, path: ANSWER_PATH, method: 'POST' }, res => {
@@ -119,12 +129,25 @@ function problems(
   return found
 }
 
-/** Spawns the child once, answers every nested call instantly, and times spawn to exit. */
-export async function measureRun(calls: number): Promise<OverheadSample> {
+/** The child started directly, or the way the bridge starts it on Linux when a launcher is given. */
+const childCommand = (launcher: string | undefined): string[] =>
+  launcher === undefined ? ['node', CHILD] : confinedArgv(launcher, ROOT, 'node')
+
+/**
+ * Spawns the child once, answers every nested call instantly, and times spawn to exit. With a launcher the child
+ * starts as the bridge starts it on Linux, and the launcher removes its own run directory when the child ends.
+ *
+ * @param {number} calls - How many sequential nested calls the script makes.
+ * @param {string | undefined} launcher - The launcher binary's path, or `undefined` to start the child directly.
+ * @returns {Promise<OverheadSample>} The measured run.
+ */
+export async function measureRun(calls: number, launcher?: string): Promise<OverheadSample> {
   const startedAt = performance.now()
-  const child = spawn('node', [CHILD], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const [command = 'node', ...args] = childCommand(launcher)
+  const token = newRunToken()
+  const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'] })
   const exited = new Promise<number | null>(resolve => child.on('close', resolve))
-  child.stdin.end(JSON.stringify({ code: scriptOf(calls), timeoutMs: SCRIPT_TIMEOUT_MS }))
+  child.stdin.end(JSON.stringify({ code: scriptOf(calls), timeoutMs: SCRIPT_TIMEOUT_MS, token }))
   let socketPath: string | undefined
   let seen = 0
   let done: DoneMessage | undefined
@@ -137,18 +160,13 @@ export async function measureRun(calls: number): Promise<OverheadSample> {
     if (message?.type === 'call' && socketPath !== undefined) {
       seen++
       arrivals.push(performance.now())
-      answers.push(postAnswer(socketPath, { id: message.id, ok: true, text: ANSWER_TEXT }))
+      answers.push(postAnswer(socketPath, { id: message.id, ok: true, text: ANSWER_TEXT, token }))
     }
   }
   await Promise.all(answers)
   const exitCode = await exited
   const ms = performance.now() - startedAt
-  const spans: number[] = []
-  let previous: number | undefined
-  for (const at of arrivals) {
-    if (previous !== undefined) spans.push(at - previous)
-    previous = at
-  }
+  const spans = arrivals.slice(1).map((at, index) => at - (arrivals[index] ?? at))
   const found = problems(exitCode, done, seen, calls, socketPath)
   return found.length === 0 ? { calls, ms, ok: true, spans } : { calls, ms, ok: false, reason: found.join('; '), spans }
 }
@@ -167,28 +185,48 @@ function printRow(row: OverheadRow, fixed: number | undefined): void {
   console.log(cells.map((cell, index) => cell.padStart(5 + index * 2)).join(''))
 }
 
-async function main(): Promise<number> {
-  const { values } = parseArgs({ options: { runs: { type: 'string', default: '7' } } })
+/**
+ * The command line's `--runs` and `--launcher`.
+ *
+ * @returns {{ runs: number; launcher: string | undefined } | string} The options, or the line that says what is wrong.
+ */
+function readOptions(): { runs: number; launcher: string | undefined } | string {
+  const { values } = parseArgs({ options: { runs: { type: 'string', default: '7' }, launcher: { type: 'string' } } })
   const runs = Number(values.runs)
-  if (!Number.isInteger(runs) || runs < 1) {
-    console.error('--runs needs a positive integer')
+  if (!Number.isInteger(runs) || runs < 1) return '--runs needs a positive integer'
+  const launcher = values.launcher === undefined ? undefined : resolve(values.launcher)
+  if (launcher !== undefined && !existsSync(launcher)) return `--launcher names ${launcher}, which does not exist`
+  return { runs, launcher }
+}
+
+async function main(): Promise<number> {
+  const options = readOptions()
+  if (typeof options === 'string') {
+    process.stderr.write(`${options}\n`)
     return 2
   }
-  console.log(`node ${process.version}, ${PINNED_PACKAGE} ${pinnedVersion()}, no model, sequential calls, instant answers, times in ms`)
+  const { runs, launcher } = options
+  const through = launcher === undefined ? '' : `, through ${launcher}`
+  process.stdout.write(`node ${process.version}, ${PINNED_PACKAGE} ${pinnedVersion()}, no model, sequential calls, instant answers, times in ms${through}\n`)
   console.log(['calls', 'runs', 'failed', 'median', 'min', 'max', 'per call', 'diff/call'].map((cell, index) => cell.padStart(5 + index * 2)).join(''))
   let fixed: number | undefined
   for (const size of SIZES) {
-    const warmUp = await measureRun(size)
-    if (!warmUp.ok) console.log(`warm-up at ${size} calls failed: ${warmUp.reason}`)
-    const samples: OverheadSample[] = []
-    for (let run = 1; run <= runs; run++) samples.push(await measureRun(size))
-    for (const sample of samples.filter(sample => !sample.ok)) console.log(`run at ${sample.calls} calls failed: ${sample.reason}`)
-    const [row] = summarizeOverhead(samples)
+    const row = await measureSize(size, runs, launcher)
     if (row === undefined) continue
     if (size === 0) fixed = row.medianMs
     printRow(row, fixed)
   }
   return 0
+}
+
+/** One warm-up run, then `runs` measured ones of a script size; each failed run is reported as it is found. */
+async function measureSize(size: number, runs: number, launcher: string | undefined): Promise<OverheadRow | undefined> {
+  const warmUp = await measureRun(size, launcher)
+  if (!warmUp.ok) process.stdout.write(`warm-up at ${size} calls failed: ${warmUp.reason}\n`)
+  const samples: OverheadSample[] = []
+  for (let run = 1; run <= runs; run++) samples.push(await measureRun(size, launcher))
+  for (const sample of samples.filter(sample => !sample.ok)) process.stdout.write(`run at ${sample.calls} calls failed: ${sample.reason}\n`)
+  return summarizeOverhead(samples)[0]
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = await main()

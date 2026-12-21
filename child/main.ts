@@ -2,13 +2,13 @@ import { CodemodeSandbox } from '@earendil-works/pi-codemode'
 import type { CodemodeResult, CodemodeTool } from '@earendil-works/pi-codemode'
 import { DISCOVERY_GLOBALS, discover } from '@earendil-works/pi-codemode/discovery'
 import type { DiscoveryCatalog, DiscoveryTool } from '@earendil-works/pi-codemode/discovery'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { timingSafeEqual } from 'node:crypto'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
-import { OUTPUT_BUDGET, withinBudget } from '../shared/budget.ts'
 import {
   ANSWER_PATH,
   EXPOSED_TOOLS,
@@ -18,7 +18,7 @@ import {
   parseRunRequest,
   scriptWithTmpdir,
 } from '../shared/protocol.ts'
-import type { CallAnswer, ChildMessage, McpTool } from '../shared/protocol.ts'
+import type { CallResult, ChildMessage, McpTool } from '../shared/protocol.ts'
 
 function send(message: ChildMessage): Promise<void> {
   return new Promise(resolve => process.stdout.write(`${JSON.stringify(message)}\n`, () => resolve()))
@@ -26,12 +26,12 @@ function send(message: ChildMessage): Promise<void> {
 
 /** Calls the script makes, waiting for the mod's answer to each over the socket. */
 class AnswerBoard {
-  private readonly waiting = new Map<number, (answer: CallAnswer) => void>()
+  private readonly waiting = new Map<number, (answer: CallResult) => void>()
   private nextId = 1
 
   async ask(tool: string, input: Record<string, unknown>, signal: AbortSignal): Promise<string> {
     const id = this.nextId++
-    const answered = new Promise<CallAnswer>((resolve, reject) => {
+    const answered = new Promise<CallResult>((resolve, reject) => {
       this.waiting.set(id, resolve)
       signal.addEventListener('abort', () => reject(new Error('the script ended')), { once: true })
     })
@@ -42,26 +42,67 @@ class AnswerBoard {
   }
 
   /** Returns whether `answer` matched a waiting call. */
-  deliver(answer: CallAnswer): boolean {
+  deliver(answer: CallResult): boolean {
     const resolve = this.waiting.get(answer.id)
     resolve?.(answer)
     return resolve !== undefined
   }
 }
 
+/** The variable through which the confinement launcher names the one directory the child may write in. */
+const RUN_DIRECTORY_VARIABLE = 'CODEMODE_RUN_DIR'
+
+/** The folder the socket lives in, and whether this child made it and so removes it. */
+type SocketFolder = { directory: string; isOwned: boolean }
+
+/**
+ * Where the socket goes: the launcher's run directory when the variable is set, a folder of the child's own under the
+ * temporary directory when it is not. A set variable that is not an absolute path to an existing directory never
+ * falls back to the temporary directory, which a confined child cannot write.
+ *
+ * @param {NodeJS.ProcessEnv} environment - The child's environment.
+ * @returns {SocketFolder | string} The folder, or the reason there is none.
+ */
+function socketFolder(environment: NodeJS.ProcessEnv): SocketFolder | string {
+  const written = environment[RUN_DIRECTORY_VARIABLE]
+  if (written === undefined) return { directory: mkdtempSync(join(tmpdir(), 'codemode-')), isOwned: true }
+  const isDirectory = isAbsolute(written) && statSync(written, { throwIfNoEntry: false })?.isDirectory() === true
+  return isDirectory
+    ? { directory: written, isOwned: false }
+    : `${RUN_DIRECTORY_VARIABLE} must be an absolute path to an existing directory, and is ${JSON.stringify(written)}`
+}
+
+/** Whether `presented` is this run's token, compared in a time that does not depend on where they differ. */
+function isTokenOfRun(presented: string | undefined, token: string): boolean {
+  if (presented === undefined) return false
+  const given = Buffer.from(presented)
+  const expected = Buffer.from(token)
+  return given.length === expected.length && timingSafeEqual(given, expected)
+}
+
+/**
+ * The socket the mod POSTs answers to. Any confined run can learn this socket's path, and have the bridge post there,
+ * so an answer is delivered only with this run's token; any other gets 403 and leaves the call waiting.
+ */
 class AnswerSocket {
-  private readonly directory = mkdtempSync(join(tmpdir(), 'codemode-'))
-  readonly path = join(this.directory, 'bridge.sock')
+  private readonly directory: string
+  private readonly isOwned: boolean
+  readonly path: string
   private readonly server: Server
 
-  constructor(board: AnswerBoard) {
+  constructor(board: AnswerBoard, folder: SocketFolder, token: string) {
+    this.directory = folder.directory
+    this.isOwned = folder.isOwned
+    this.path = join(folder.directory, 'bridge.sock')
     this.server = createServer((req, res) => {
       const chunks: Buffer[] = []
       req.on('data', (chunk: Buffer) => chunks.push(chunk))
       req.on('end', () => {
         const answer = parseCallAnswer(Buffer.concat(chunks).toString('utf8'))
-        const isAccepted = req.method === 'POST' && req.url === ANSWER_PATH && answer !== undefined
-        res.statusCode = isAccepted && board.deliver(answer) ? 204 : 400
+        const isAnswer = req.method === 'POST' && req.url === ANSWER_PATH && answer !== undefined
+        if (!isAnswer) res.statusCode = 400
+        else if (!isTokenOfRun(answer.token, token)) res.statusCode = 403
+        else res.statusCode = board.deliver(answer.result) ? 204 : 400
         res.end()
       })
     })
@@ -78,7 +119,9 @@ class AnswerSocket {
     return new Promise<void>(resolve => {
       this.server.close(() => resolve())
       this.server.closeAllConnections()
-    }).finally(() => rmSync(this.directory, { recursive: true, force: true }))
+    }).finally(() => {
+      if (this.isOwned) rmSync(this.directory, { recursive: true, force: true })
+    })
   }
 }
 
@@ -90,13 +133,6 @@ async function readStdin(): Promise<string> {
 
 function outputText(result: CodemodeResult): string {
   return result.output.flatMap(item => (item.type === 'text' ? [item.text] : [])).join('\n')
-}
-
-/** A folder of its own per run, so two runs never share or overwrite a file. */
-function spillToFile(whole: string): string {
-  const path = join(mkdtempSync(join(tmpdir(), 'codemode-output-')), 'output.txt')
-  writeFileSync(path, whole, 'utf8')
-  return path
 }
 
 type DeclaredTool = DiscoveryTool & { name: string; description: string }
@@ -125,8 +161,13 @@ class CodemodeChild {
       await send({ type: 'done', ok: false, error: 'the run request on standard input is malformed', output: '' })
       return
     }
+    const folder = socketFolder(process.env)
+    if (typeof folder === 'string') {
+      await send({ type: 'done', ok: false, error: folder, output: '' })
+      return
+    }
     const board = new AnswerBoard()
-    const socket = new AnswerSocket(board)
+    const socket = new AnswerSocket(board, folder, request.token)
     const declared = this.declaredTools(request.mcpTools)
     const sandbox = new CodemodeSandbox({
       tools: this.tools(board, declared),
@@ -181,7 +222,7 @@ class CodemodeChild {
   }
 
   private closing(result: CodemodeResult): ChildMessage {
-    const output = withinBudget(outputText(result), OUTPUT_BUDGET, spillToFile)
+    const output = outputText(result)
     return result.ok
       ? { type: 'done', ok: true, output }
       : { type: 'done', ok: false, error: errorText(result.error), output }

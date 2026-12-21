@@ -133,7 +133,7 @@ pub trait Steps {
     fn load_seccomp(&mut self) -> Result<(), String>;
 
     /// Mark every file descriptor from 3 up close-on-exec, so the command does not inherit one that Landlock never
-    /// checked.
+    /// checked. The one kept open is the launcher's own write end of the pipe whose end removes the run directory.
     ///
     /// # Errors
     /// A description of why the descriptors could not be marked.

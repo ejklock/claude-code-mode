@@ -116,6 +116,8 @@ export const register: Register = (on, options) => {
                 manifest: () => $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`),
               },
               isExecutable: isExecutableFile(argv => $.process.run(argv)),
+              statPath: path => $.fs.stat(path),
+              now: () => $.clock.now(),
             }),
           forget: () => sessionLauncher.forgetLauncher(),
           temporaryDirectory: () => sessionLauncher.temporaryDirectory({ read: () => $.env.get('TMPDIR'), realPath }),
@@ -136,7 +138,7 @@ export const register: Register = (on, options) => {
           await update($, RUNS, change)
         },
         now: () => $.clock.now(),
-        sleep: ms => $.clock.sleep(ms),
+        sleep: (ms, signal) => $.clock.sleep(ms, signal && { signal }),
         tmpdir: () => sessionTmpdir,
         keepTmpdir: answer => {
           sessionTmpdir = answer

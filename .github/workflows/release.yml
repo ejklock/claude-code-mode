@@ -1,10 +1,13 @@
 name: Release
 
 # Push a tag vX.Y.Z equal to the version in package.json, .claude-plugin/plugin.json,
-# shim/Cargo.toml and bin/codemode-nudge-shim. The release job runs the checks and creates a
-# draft, each binary job attaches codemode-nudge-TARGET and its .sha256, and the verify job
-# publishes the draft only when every asset is present and its checksum matches. The hook shim
-# pins the same version and downloads these assets.
+# shim/Cargo.toml, launcher/Cargo.toml and the two shims in bin/. The release job runs the checks
+# and creates a draft. Each binary job attaches codemode-nudge-TARGET and its .sha256, and each
+# Linux one also codemode-launcher-TARGET, its .sha256 and the bundle of its signed build
+# provenance (.sigstore.json). The verify job publishes the draft only when every asset is present,
+# its checksum matches and each launcher passes the provenance check an install runs on it, which
+# uses the runner's gh and needs no permission beyond the job's. The shims pin the same version and
+# download these assets.
 
 on:
   push:
@@ -30,8 +33,11 @@ jobs:
         run: bash scripts/check-version.sh "$TAG"
       - run: npm ci
       - run: npm run typecheck
+      # npm test runs the child through the launcher, which it does not skip under CI.
+      - run: cargo build --release --locked --manifest-path launcher/Cargo.toml
       - run: npm test
       - run: cargo test --locked --manifest-path shim/Cargo.toml
+      - run: cargo test --locked --manifest-path launcher/Cargo.toml
       - run: npx -y @anthropic-ai/claude-code@2.1.291 plugin validate .
       - run: npx -y @anthropic-ai/claude-code@2.1.291 plugin test .
       - name: Create the draft GitHub release
@@ -44,8 +50,11 @@ jobs:
     name: binary (${{ matrix.target }})
     needs: release
     runs-on: ${{ matrix.os }}
+    # id-token and attestations sign and store the launcher's build provenance.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +92,40 @@ jobs:
             shasum -a 256 "$asset" > "$asset.sha256"
           fi
           gh release upload "$TAG" "$asset" "$asset.sha256" --clobber
+      - name: Build codemode-launcher
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --manifest-path launcher/Cargo.toml --target "$TARGET"
+      - name: Package the launcher and its checksum
+        if: runner.os == 'Linux'
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          asset="codemode-launcher-$TARGET"
+          cp "launcher/target/$TARGET/release/codemode-launcher" "$asset"
+          test "$("./$asset" --version)" = "${TAG#v}"
+          sha256sum "$asset" > "$asset.sha256"
+      - name: Sign the launcher's build provenance
+        id: provenance
+        if: runner.os == 'Linux'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: codemode-launcher-${{ matrix.target }}
+      - name: Attach the launcher, its checksum and its provenance bundle
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          asset="codemode-launcher-$TARGET"
+          cp "$BUNDLE" "$asset.sigstore.json"
+          gh release upload "$TAG" "$asset" "$asset.sha256" "$asset.sigstore.json" --clobber
 
   verify:
     needs: [release, binaries]

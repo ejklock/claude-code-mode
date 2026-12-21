@@ -2,6 +2,8 @@
 //!
 //! Runs COMMAND confined by Landlock and seccomp. When any confinement step cannot be applied, COMMAND does not run:
 //! the launcher prints one `codemode-launcher: refused: REASON` line to stderr and exits with 125.
+//!
+//! `codemode-launcher --version` prints the version and exits 0 without confining anything.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -15,7 +17,12 @@ use codemode_launcher::system::{self, Environment, Request};
 const REFUSED_EXIT_CODE: u8 = 125;
 
 fn main() -> ExitCode {
-    match confine(std::env::args_os().skip(1)) {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if asks_for_version(&args) {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    match confine(args.into_iter()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => refuse(&reason),
     }
@@ -75,6 +82,18 @@ fn parse_command_line(args: impl Iterator<Item = OsString>) -> Result<Request, S
     })
 }
 
+/// Whether the command line asks the launcher for its own version: `--version` as the first argument, so one after
+/// `--` stays the command's.
+///
+/// # Arguments
+/// * `args` - The command line without the program name.
+///
+/// # Returns
+/// `true` when the launcher has only its version to print.
+fn asks_for_version(args: &[OsString]) -> bool {
+    args.first().is_some_and(|argument| argument == "--version")
+}
+
 fn refuse(reason: &str) -> ExitCode {
     let one_line: String = reason
         .chars()
@@ -97,6 +116,25 @@ mod tests {
 
     fn parse(items: &[&str]) -> Result<Request, String> {
         parse_command_line(items.iter().map(OsString::from))
+    }
+
+    fn asks(items: &[&str]) -> bool {
+        asks_for_version(&items.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_leading_version_option_asks_for_the_version() {
+        assert!(asks(&["--version"]));
+    }
+
+    #[test]
+    fn a_version_option_after_the_separator_belongs_to_the_command() {
+        assert!(!asks(&["--", "node", "--version"]));
+        assert_eq!(
+            parse(&["--", "node", "--version"]).unwrap().args,
+            ["--version"]
+        );
+        assert!(!asks(&[]));
     }
 
     #[test]

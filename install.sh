@@ -75,6 +75,13 @@ if (hit && hit.installPath) process.stdout.write(hit.installPath);
 (cd "$INSTALL_PATH" && npm ci --omit=dev) ||
   fail "npm ci failed in '$INSTALL_PATH'. Run 'npm ci --omit=dev' there by hand."
 
+# On Linux codemode refuses every script without its confinement launcher, so a launcher that can
+# be neither downloaded and checked nor built fails the install.
+if [ "$(uname -s)" = Linux ]; then
+  bash "$INSTALL_PATH/bin/codemode-launcher-shim" install ||
+    fail "the confinement launcher step failed. Fix what it names above, then run 'bash $INSTALL_PATH/bin/codemode-launcher-shim install'."
+fi
+
 # The nudge hooks run a prebuilt binary of the pinned release; the hooks also install it on
 # their own the first time they run. Without it, they stay silent and codemode works as before.
 if ! bash "$INSTALL_PATH/bin/codemode-nudge-shim" install; then

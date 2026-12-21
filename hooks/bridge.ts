@@ -45,8 +45,8 @@ export type BridgeHost = {
   /** Applies a change to the runs the transcript draws from. */
   publish: (change: (runs: CodemodeRun[]) => CodemodeRun[]) => Promise<void>
   now: () => Promise<number>
-  /** Resolves after `ms` milliseconds; the hooks loader gives a module no timer of its own. */
-  sleep: (ms: number) => Promise<void>
+  /** Resolves after `ms` milliseconds and rejects once `signal` aborts; the hooks loader gives a module no timer of its own. */
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>
   /** What the session knows of the Bash tool's temporary directory. */
   tmpdir?: () => TmpdirState
   /** Keeps what a read learned for the session. With `tmpdir`, it lets the bridge read at all. */
@@ -420,8 +420,14 @@ type DoneMessage = Extract<ChildMessage, { type: 'done' }>
 /** What the check of the announced socket found: the path answers are posted to, or the line that refuses the run. */
 type SocketCheck = { kind: 'accepted'; path: string } | { kind: 'refused'; line: string }
 
-/** How long the reads that check a confined child's socket may take before the run is refused, in milliseconds. */
-const SOCKET_CHECK_MS = 10_000
+/**
+ * How long the host's reads may take before the run is refused, in milliseconds: those that look the launcher up
+ * before the child starts, and those that check a confined child's socket.
+ */
+const HOST_READS_MS = 10_000
+
+/** What a bounded wait on the host's reads came to: their answer, or why the bridge gave up on them. */
+type Bounded<T> = { answered: true; value: T } | { answered: false; why: string }
 
 /** The most bytes a Unix socket path holds: Linux's `sun_path` has 108, and one of them is the closing NUL. */
 const SOCKET_PATH_BYTE_LIMIT = 107
@@ -631,7 +637,7 @@ export class CodemodeBridge {
    * A script that ended well has all its calls answered; one that left a dialog open gave it the grace in `askUser`.
    * One that failed (a deadline included) may leave a call still running in the session; it is waited for only the
    * grace, then the ledger lists it as unknown. A call still waiting for the socket check is settled within
-   * {@link SOCKET_CHECK_MS} of the child's `listening` line, so neither wait is left to a host read that never answers.
+   * {@link HOST_READS_MS} of the child's `listening` line, so neither wait is left to a host read that never answers.
    */
   private async awaitAnswers(state: RunState): Promise<void> {
     const settled = Promise.allSettled(state.answers)
@@ -743,9 +749,31 @@ export class CodemodeBridge {
   }
 
   /**
+   * The answer of the host's reads, given {@link HOST_READS_MS}: past that, or when the host cannot wait, the bridge
+   * gives up on them. The wait is aborted once the race is over, so none is left running.
+   *
+   * @param {Promise<T>} reads - The host's reads under way.
+   * @param {string} late - Why the bridge gave up, when the time passed.
+   * @returns {Promise<Bounded<T>>} The reads' answer, or why there is none.
+   * @throws {Error} When the reads reject before the bridge gives up on them.
+   */
+  private async withinBound<T>(reads: Promise<T>, late: string): Promise<Bounded<T>> {
+    const waiting = new AbortController()
+    const bound = this.host.sleep(HOST_READS_MS, waiting.signal).then(
+      (): Bounded<T> => ({ answered: false, why: late }),
+      (error: unknown): Bounded<T> => ({ answered: false, why: `the bridge could not wait for the check: ${errorMessage(error)}` }),
+    )
+    try {
+      return await Promise.race([reads.then((value): Bounded<T> => ({ answered: true, value })), bound])
+    } finally {
+      waiting.abort()
+    }
+  }
+
+  /**
    * The command that starts the child. Where the host confines it, a run with no launcher found, a platform that could
-   * not be determined, or a lookup that failed, ends here as a recorded problem and no child starts: a missing
-   * confinement never means an unconfined run.
+   * not be determined, or a lookup that failed or did not end within {@link HOST_READS_MS}, ends here as a recorded
+   * problem and no child starts: a missing confinement never means an unconfined run.
    *
    * @param {RunState} state - The run, which takes the problem and learns whether the launcher starts the child.
    * @returns {Promise<string[] | undefined>} The argument vector, or `undefined` when the run was refused.
@@ -754,18 +782,22 @@ export class CodemodeBridge {
     const { pluginRoot, nodeCommand, launcher } = this.host
     const plain = [nodeCommand, `${pluginRoot}/child/launch.mjs`]
     if (launcher === undefined) return plain
+    const refuse = (why: string): undefined => {
+      recordProblem(state, `codemode refused the script: the confinement launcher could not be looked up: ${why}`)
+    }
     try {
-      const found = await launcher.lookUp()
+      const looked = await this.withinBound(launcher.lookUp(), `it did not answer within ${HOST_READS_MS / 1000} seconds`)
+      if (!looked.answered) return refuse(looked.why)
+      const found = looked.value
       if (found.kind === 'unconfined') return plain
       if (found.kind === 'missing') {
-        recordProblem(state, missingLauncherLine(found.searched, pluginRoot))
+        recordProblem(state, missingLauncherLine(found, pluginRoot))
         return undefined
       }
       state.confined = true
       return confinedArgv(found.path, pluginRoot, nodeCommand)
     } catch (error) {
-      recordProblem(state, `codemode refused the script: the confinement launcher could not be looked up: ${errorMessage(error)}`)
-      return undefined
+      return refuse(errorMessage(error))
     }
   }
 
@@ -809,7 +841,7 @@ export class CodemodeBridge {
    * bridge never connects there. The answers go where the path landed when it was checked. Another run's socket passes
    * this check, and its child refuses answers that lack its token. An unconfined run keeps the path it was given.
    * Nothing is recorded here: a run that asks for no tool never needs the socket, which its child removes as it ends.
-   * The host's reads have {@link SOCKET_CHECK_MS}: past that, or when the host cannot wait, the socket is refused.
+   * The host's reads have {@link HOST_READS_MS}: past that, or when the host cannot wait, the socket is refused.
    *
    * @param {string} socketPath - The path from the child's `listening` line.
    * @param {boolean} confined - Whether the launcher started the child.
@@ -818,8 +850,8 @@ export class CodemodeBridge {
   private async checkSocket(socketPath: string, confined: boolean): Promise<SocketCheck> {
     const { launcher } = this.host
     if (!confined || launcher === undefined) return { kind: 'accepted', path: socketPath }
-    const expired = (): SocketCheck => refusedSocket(socketPath, 'TMPDIR', `it could not be checked within ${SOCKET_CHECK_MS / 1000} seconds`)
-    return Promise.race([this.readSocket(socketPath, launcher), this.host.sleep(SOCKET_CHECK_MS).then(expired, expired)])
+    const checked = await this.withinBound(this.readSocket(socketPath, launcher), `it could not be checked within ${HOST_READS_MS / 1000} seconds`)
+    return checked.answered ? checked.value : refusedSocket(socketPath, 'TMPDIR', checked.why)
   }
 
   /** What the host's reads say of the socket a confined child announced; a read that fails refuses it. */

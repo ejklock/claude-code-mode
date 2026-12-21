@@ -140,8 +140,17 @@ describe('the codemode-nudge hook shim, with no cargo on PATH', { skip: TARGET =
 })
 
 describe('the release scripts', () => {
-  const script = (name: string, args: string[]) =>
-    spawnSync('bash', [join(ROOT, 'scripts', name), ...args], { encoding: 'utf8' })
+  const script = (name: string, args: string[], env = process.env) =>
+    spawnSync('bash', [join(ROOT, 'scripts', name), ...args], { encoding: 'utf8', env })
+
+  /** This host's environment with a `gh` first on PATH that accepts every provenance check. */
+  function acceptingGh(): NodeJS.ProcessEnv {
+    const bin = join(scratch, 'accepting-gh')
+    mkdirSync(bin, { recursive: true })
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 0\n')
+    chmodSync(join(bin, 'gh'), 0o755)
+    return { ...process.env, PATH: `${bin}:${process.env.PATH}` }
+  }
 
   it('check-version accepts the tag of the pinned version, refuses another, and rejects a malformed tag', () => {
     assert.equal(script('check-version.sh', [`v${VERSION}`]).status, 0)
@@ -160,11 +169,17 @@ describe('the release scripts', () => {
       writeFileSync(join(dir, name), target)
       writeFileSync(join(dir, `${name}.sha256`), `${createHash('sha256').update(target).digest('hex')}  ${name}\n`)
     }
-    const ok = script('verify-release-assets.sh', ['--assets-dir', dir, 'v0.0.0'])
+    for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) {
+      const name = `codemode-launcher-${target}`
+      writeFileSync(join(dir, name), target)
+      writeFileSync(join(dir, `${name}.sha256`), `${createHash('sha256').update(target).digest('hex')}  ${name}\n`)
+      writeFileSync(join(dir, `${name}.sigstore.json`), '{}\n')
+    }
+    const ok = script('verify-release-assets.sh', ['--assets-dir', dir, 'v0.0.0'], acceptingGh())
     assert.equal(ok.status, 0)
     writeFileSync(join(dir, 'codemode-nudge-aarch64-apple-darwin'), 'tampered')
     rmSync(join(dir, 'codemode-nudge-aarch64-unknown-linux-gnu.sha256'))
-    const bad = script('verify-release-assets.sh', ['--assets-dir', dir, 'v0.0.0'])
+    const bad = script('verify-release-assets.sh', ['--assets-dir', dir, 'v0.0.0'], acceptingGh())
     assert.equal(bad.status, 1)
     assert.deepEqual(bad.stdout.trim().split('\n'), ['codemode-nudge-aarch64-apple-darwin', 'codemode-nudge-aarch64-unknown-linux-gnu.sha256'])
   })

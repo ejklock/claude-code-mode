@@ -35,14 +35,22 @@ export type RunProcess = (argv: string[]) => Promise<ProcessOutput>
 /** Answers whether the path is a regular file the user may execute. */
 export type IsExecutable = (path: string) => Promise<boolean>
 
-/** How a run starts: with no confinement, through the launcher at `path`, or not at all because none was found. */
+/** What a path leads to and when it last changed; rejects when the host cannot tell. */
+export type StatPath = (path: string) => Promise<{ kind: string; mtimeMs: number }>
+
+/**
+ * How a run starts: with no confinement, through the launcher at `path`, or not at all because none was found.
+ * `installing` says an install of the pinned release holds a fresh lock, so a later run may find it.
+ */
 export type LauncherLookup =
   | { kind: 'unconfined' }
   | { kind: 'found'; path: string }
-  | { kind: 'missing'; searched: readonly string[] }
+  | { kind: 'missing'; searched: readonly string[]; installing: boolean }
 
 const LAUNCHER_NAME = 'codemode-launcher'
 const REFUSED_PREFIX = 'codemode-launcher: refused: '
+/** How long the lock of `bin/codemode-launcher-shim` counts; past it the shim drops the lock and tries again. */
+const INSTALL_LOCK_MS = 10 * 60_000
 const FALLBACK_TEMPORARY_DIRECTORY = '/tmp'
 const RUN_DIRECTORY_PREFIX = 'codemode-run-'
 const OUTPUT_DIRECTORY_PREFIX = 'codemode-output-'
@@ -128,6 +136,17 @@ function dataHome(environment: LauncherEnvironment): string | undefined {
 }
 
 /**
+ * The folder of the pinned release of the plugin's version, where `bin/codemode-launcher-shim` installs it.
+ *
+ * @param {LauncherEnvironment} environment - The host's variables and the plugin's version.
+ * @returns {string | undefined} The folder, or `undefined` when the data folder or the version is unknown.
+ */
+function releaseFolder(environment: LauncherEnvironment): string | undefined {
+  const data = dataHome(environment)
+  return data === undefined || environment.version === undefined ? undefined : `${data}/codemode-launcher/${environment.version}`
+}
+
+/**
  * Where the launcher may be, in the order it is looked for: the pinned release of the plugin's version, then the
  * build in the plugin's own checkout.
  *
@@ -136,40 +155,54 @@ function dataHome(environment: LauncherEnvironment): string | undefined {
  * @returns {string[]} The candidate paths, the pinned one first when its parts are known.
  */
 export function launcherPaths(environment: LauncherEnvironment, pluginRoot: string): string[] {
-  const data = dataHome(environment)
-  const pinned =
-    data === undefined || environment.version === undefined
-      ? []
-      : [`${data}/codemode-launcher/${environment.version}/${LAUNCHER_NAME}`]
+  const folder = releaseFolder(environment)
+  const pinned = folder === undefined ? [] : [`${folder}/${LAUNCHER_NAME}`]
   return [...pinned, `${pluginRoot}/launcher/target/release/${LAUNCHER_NAME}`]
 }
 
-/**
- * Finds the launcher a Linux run starts through: the first candidate that is an executable file wins, and none means
- * the run is refused.
- *
- * @param {LauncherEnvironment} environment - The host's variables and the plugin's version.
- * @param {string} pluginRoot - The plugin's directory.
- * @param {IsExecutable} isExecutable - The host's file check.
- * @returns {Promise<LauncherLookup>} The launcher found, or the places that were searched.
- */
-export async function lookUpLauncher(
-  environment: LauncherEnvironment,
-  pluginRoot: string,
-  isExecutable: IsExecutable,
-): Promise<LauncherLookup> {
-  const searched = launcherPaths(environment, pluginRoot)
-  for (const path of searched) {
-    if (await isExecutable(path)) return { kind: 'found', path }
-  }
-  return { kind: 'missing', searched }
-}
-
-/** What one lookup reads and runs: the host's reads, the plugin's directory and its file check. */
+/** What one lookup reads and runs: the host's reads, the plugin's directory, its file check, stat and clock. */
 export type LauncherHost = {
   readers: LauncherReaders
   pluginRoot: string
   isExecutable: IsExecutable
+  statPath: StatPath
+  /** The time now, in milliseconds since the epoch. */
+  now: () => Promise<number>
+}
+
+/**
+ * Whether an install holds its lock: a folder changed less than {@link INSTALL_LOCK_MS} ago. An older one is what a
+ * failed install left behind, which the shim replaces at its next try.
+ *
+ * @param {string} lock - The lock's path.
+ * @param {Pick<LauncherHost, 'statPath' | 'now'>} host - The host's stat and clock.
+ * @returns {Promise<boolean>} `false` also when the lock or the time cannot be read.
+ */
+async function isInstallUnderWay(lock: string, host: Pick<LauncherHost, 'statPath' | 'now'>): Promise<boolean> {
+  try {
+    const found = await host.statPath(lock)
+    return found.kind === 'dir' && (await host.now()) - found.mtimeMs < INSTALL_LOCK_MS
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Finds the launcher a Linux run starts through: the first candidate that is an executable file wins, and none means
+ * the run is refused. Only then is the install lock looked for.
+ *
+ * @param {LauncherEnvironment} environment - The host's variables and the plugin's version.
+ * @param {Omit<LauncherHost, 'readers'>} host - The plugin's directory and the host's file check, stat and clock.
+ * @returns {Promise<LauncherLookup>} The launcher found, or the places that were searched and whether an install is
+ *   under way.
+ */
+export async function lookUpLauncher(environment: LauncherEnvironment, host: Omit<LauncherHost, 'readers'>): Promise<LauncherLookup> {
+  const searched = launcherPaths(environment, host.pluginRoot)
+  for (const path of searched) {
+    if (await host.isExecutable(path)) return { kind: 'found', path }
+  }
+  const folder = releaseFolder(environment)
+  return { kind: 'missing', searched, installing: folder !== undefined && (await isInstallUnderWay(`${folder}.lock`, host)) }
 }
 
 /**
@@ -211,7 +244,7 @@ export class LauncherCache {
   /**
    * How a run starts, probing the platform and the launcher only for what the session has not learned yet.
    *
-   * @param {LauncherHost} host - The host's reads and file check.
+   * @param {LauncherHost} host - The host's reads and checks.
    * @returns {Promise<LauncherLookup>} Unconfined on macOS, the launcher on Linux, or the places searched in vain.
    * @throws {Error} When the platform cannot be determined; nothing is kept then.
    */
@@ -220,7 +253,7 @@ export class LauncherCache {
     this.platform ??= await readPlatform(host.readers.uname)
     if (this.platform === 'darwin') return { kind: 'unconfined' }
     const environment = await readLauncherEnvironment(host.readers)
-    const lookup = await lookUpLauncher(environment, host.pluginRoot, host.isExecutable)
+    const lookup = await lookUpLauncher(environment, host)
     if (lookup.kind === 'found') this.found = lookup
     return lookup
   }
@@ -334,15 +367,19 @@ export async function saveOutputFile(whole: string, temporaryDirectory: string |
 }
 
 /**
- * The refusal when no launcher was found: it names every place looked in and a command that builds one.
+ * The refusal when no launcher was found: while an install holds its lock, to retry; otherwise every place looked in
+ * and the command that installs one. Both name that command, since a failed install keeps its lock for a while.
  *
- * @param {readonly string[]} searched - The paths looked in, in order.
+ * @param {Extract<LauncherLookup, { kind: 'missing' }>} missing - What the lookup found instead of a launcher.
  * @param {string} pluginRoot - The plugin's directory.
  * @returns {string} One paragraph for the model.
  */
-export function missingLauncherLine(searched: readonly string[], pluginRoot: string): string {
-  const build = `cargo build --release --locked --manifest-path ${pluginRoot}/launcher/Cargo.toml`
-  return `codemode refused the script: the confinement launcher is not installed, so the child would run unconfined. Looked for it at ${searched.join(' and at ')}. Install it by building it with \`${build}\`.`
+export function missingLauncherLine(missing: Extract<LauncherLookup, { kind: 'missing' }>, pluginRoot: string): string {
+  const install = `bash ${pluginRoot}/bin/codemode-launcher-shim install`
+  if (missing.installing) {
+    return `codemode refused the script: the confinement launcher is being installed. Retry in a moment. If this message stays, run \`${install}\`, which says what is missing.`
+  }
+  return `codemode refused the script: the confinement launcher is not installed, so the child would run unconfined. Looked for it at ${missing.searched.join(' and at ')}. Install it with \`${install}\`.`
 }
 
 /**

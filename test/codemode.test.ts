@@ -45,6 +45,16 @@ type Plan = {
   platform?: string
   /** The files the host reports as executable files. */
   executables?: readonly string[]
+  /** The folders the host reports, each last changed when the mock clock started. */
+  directories?: readonly string[]
+  /** `$.fs.stat` of those folders is refused. */
+  statFails?: boolean
+  /** The host read that never answers. */
+  unanswered?: 'uname' | 'manifest' | 'test'
+  /** `uname -s` answers only once this has passed. */
+  unameWaits?: () => Promise<void>
+  /** The signal of every 10-second wait that reached the engine is kept here. */
+  boundSignals?: AbortSignal[]
   /** The host's environment variables, by name. */
   hostEnv?: Record<string, string>
   /** The variable whose read never answers. */
@@ -88,21 +98,42 @@ const processResult = (stdout: string, exitCode = 0) => ({
   value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
 })
 
+/** `test -f PATH -a -x PATH` asks for an executable file. */
+function testResult(plan: Plan, args: readonly string[]) {
+  return processResult('', plan.executables?.includes(args.at(-1) ?? '') === true ? 0 : 1)
+}
+
+/** Stands in for the commands the mod runs on the host: the platform probe, the file test and `mktemp`. */
+function standInCommands(on: On, plan: Plan, commands: (readonly string[])[]): void {
+  on('process.run', async (_$, e) => {
+    const [command, ...rest] = e.argv
+    commands.push(e.argv)
+    if (command === plan.unanswered) return new Promise<never>(() => {})
+    if (command === 'uname') {
+      await plan.unameWaits?.()
+      return processResult(plan.platform ?? 'Darwin\n')
+    }
+    if (command === 'test') return testResult(plan, rest)
+    if (command === 'mktemp') return plan.mktempFails === true ? processResult('', 1) : processResult(`${SAVED_DIRECTORY}\n`)
+    return processResult('', 127)
+  })
+}
+
 /**
  * Stands in for the host the mod asks about itself: the platform, the files it may run, the environment, the plugin's
  * manifest and the place an over-long output is saved. Only the kit's own process and file calls are answered.
  */
 function standInHost(on: On, plan: Plan, written: Record<string, string>, commands: (readonly string[])[]): void {
-  on('process.run', (_$, e) => {
-    const [command, ...rest] = e.argv
-    commands.push(e.argv)
-    if (command === 'uname') return processResult(plan.platform ?? 'Darwin\n')
-    if (command === 'test') return processResult('', plan.executables?.includes(rest.at(-1) ?? '') === true ? 0 : 1)
-    if (command === 'mktemp') return plan.mktempFails === true ? processResult('', 1) : processResult(`${SAVED_DIRECTORY}\n`)
-    return processResult('', 127)
-  })
+  standInCommands(on, plan, commands)
   standInEnv(on, plan)
+  // The kit answers no `clock.sleep` of its own, so without a mock clock beneath, the 10-second bound on the host's
+  // reads never passes. Shorter waits are left as the kit has them.
+  on('clock.sleep', { ms: 10_000 }, (_$, e, next) => {
+    plan.boundSignals?.push(next.signal)
+    return next(e).catch(() => new Promise<never>(() => {}))
+  })
   on('fs.read', (_$, e) => {
+    if (plan.unanswered === 'manifest') return new Promise<never>(() => {})
     if (e.path.endsWith('/.claude-plugin/plugin.json')) return { value: JSON.stringify({ version: PLUGIN_VERSION }) }
     return { deny: `no stand-in file ${e.path}` }
   })
@@ -111,7 +142,7 @@ function standInHost(on: On, plan: Plan, written: Record<string, string>, comman
     written[e.path] = e.text
     return { value: undefined }
   })
-  standInStat(on, plan.realPath)
+  standInStat(on, plan)
 }
 
 /** Stands in for `$.env.get`: the plan's variables, with no answer at all for the one it leaves unanswered. */
@@ -119,11 +150,17 @@ function standInEnv(on: On, plan: Plan): void {
   on('env.get', (_$, e) => (e.name === plan.unansweredVariable ? new Promise<never>(() => {}) : { value: plan.hostEnv?.[e.name] }))
 }
 
-/** Stands in for `$.fs.stat`: a path lands where `landing` says, or on itself when there is none. */
-function standInStat(on: On, landing: Plan['realPath']): void {
+/**
+ * Stands in for `$.fs.stat`: a path lands where the plan says, or on itself when it says nothing; a folder of the plan
+ * is a folder changed at time 0, and any other path is neither a file nor a folder.
+ */
+function standInStat(on: On, plan: Plan): void {
   on('fs.stat', async (_$, e) => {
-    const realPath = landing === undefined ? e.path : await landing(e.path)
-    return { value: { kind: 'other' as const, size: 0, mtimeMs: 0, isLink: false, ...(realPath === undefined ? {} : { realPath }) } }
+    const isFolder = plan.directories?.includes(e.path) === true
+    if (isFolder && plan.statFails === true) return { deny: 'the stat is refused' }
+    const realPath = plan.realPath === undefined ? e.path : await plan.realPath(e.path)
+    const kind = isFolder ? ('dir' as const) : ('other' as const)
+    return { value: { kind, size: 0, mtimeMs: 0, isLink: false, ...(realPath === undefined ? {} : { realPath }) } }
   })
 }
 
@@ -3784,8 +3821,8 @@ describe('a call to a hidden MCP tool from a script', () => {
   })
 
   test('is refused after 15 seconds when every tool of its server is hidden, and never checked or run', { options: { mcpHidden: 'fake' } }, async ($, on) => {
-    // The 30 pauses of the wait end at once.
-    on('clock.sleep', () => ({ value: undefined }))
+    // The 30 pauses of the wait end at once; the longer bound on the launcher lookup never passes.
+    on('clock.sleep', (_$, e) => (e.ms < 10_000 ? { value: undefined } : new Promise<never>(() => {})))
     on('clock.now', () => ({ value: 1_000 }))
     const mcp = standInMcp(on, [ECHO, OTHER_FAKE])
     const stand = standIn(on, { pieces: [listening, call(1, ECHO.name, { text: 'hi' }), { waitForPosts: 1 }, failedDone('caught')] })
@@ -3801,6 +3838,7 @@ const HOME = '/home/owner'
 const PLUGIN_ROOT = '/plugin'
 const PINNED_LAUNCHER = `${HOME}/.local/share/codemode-launcher/${PLUGIN_VERSION}/codemode-launcher`
 const LOCAL_LAUNCHER = `${PLUGIN_ROOT}/launcher/target/release/codemode-launcher`
+const INSTALL_LOCK = `${HOME}/.local/share/codemode-launcher/${PLUGIN_VERSION}.lock`
 const RUN_SOCKET = '/tmp/codemode-run-aB3dE9/bridge.sock'
 const confinedListening = line({ type: 'listening', socketPath: RUN_SOCKET })
 const REFUSED_ON_KERNEL ='codemode-launcher: refused: landlock is not supported by this kernel\n'
@@ -3817,6 +3855,12 @@ type ConfinedPlan = {
   version?: string
   /** The files that are executable files; every other path is missing or not executable. */
   executable?: readonly string[]
+  /** The folders the host has. */
+  directories?: readonly string[]
+  /** Every wait the bridge asked of the host is kept here. */
+  waits?: { ms: number; signal: AbortSignal | undefined }[]
+  /** How the host waits; absent, only a wait under 10 seconds passes. */
+  sleep?: (ms: number) => Promise<void>
   pluginRoot?: string
   nodeCommand?: string
   pieces?: string[]
@@ -3827,8 +3871,8 @@ type ConfinedPlan = {
   save?: (whole: string) => Promise<string>
   /** The `TMPDIR` the host reads; absent, none is set. */
   temporaryDirectory?: string
-  /** Where `$.fs.stat` says a path lands; absent, the path itself. */
-  realPath?: (path: string) => string | undefined
+  /** Where `$.fs.stat` says a path lands, at once or later; absent, the path itself. */
+  realPath?: (path: string) => string | undefined | Promise<string | undefined>
   /** Reading `TMPDIR` fails with this reason. */
   temporaryDirectoryUnreadable?: string
   /** The spawn fails to start with a reason that quotes the run request. */
@@ -3914,7 +3958,10 @@ async function confinedSession(plan: ConfinedPlan): Promise<{ run: () => Promise
       published.push(JSON.stringify(runs))
     },
     now: async () => 1_000,
-    sleep: onlyShortWaitsPass,
+    sleep: (ms, signal) => {
+      plan.waits?.push({ ms, signal })
+      return (plan.sleep ?? onlyShortWaitsPass)(ms)
+    },
     ...(plan.confined === false ? {} : { launcher: planLauncher(plan, { cache, pluginRoot, probed, resolved, counts }) }),
     ...(plan.save === undefined ? {} : { saveOutput: plan.save }),
   }
@@ -3954,6 +4001,11 @@ function planLauncher(
           probed.push(path)
           return plan.executable?.includes(path) === true
         },
+        statPath: async (path: string) => {
+          if (plan.directories?.includes(path) !== true) throw new Error(`no such path: ${path}`)
+          return { kind: 'dir', mtimeMs: 1_000 }
+        },
+        now: async () => 1_000,
       }),
     forget: () => cache.forgetLauncher(),
     temporaryDirectory: () =>
@@ -4059,7 +4111,33 @@ describe('a run with no launcher or a refusing one', () => {
     expect(error).toContain('refused')
     expect(error).toContain(PINNED_LAUNCHER)
     expect(error).toContain(LOCAL_LAUNCHER)
-    expect(error).toContain(`cargo build --release --locked --manifest-path ${PLUGIN_ROOT}/launcher/Cargo.toml`)
+    expect(error).toContain(`bash ${PLUGIN_ROOT}/bin/codemode-launcher-shim install`)
+    expect(error).not.toContain('being installed')
+  })
+
+  for (const [name, plan] of [
+    ['under HOME', { directories: [INSTALL_LOCK] }],
+    ['under XDG_DATA_HOME', { xdgDataHome: '/data', directories: [`/data/codemode-launcher/${PLUGIN_VERSION}.lock`] }],
+  ] as const) {
+    test(`with the install lock ${name} the refusal says the launcher is being installed and to retry`, async () => {
+      const { outcome, spawned } = await runConfined(plan)
+      expect(spawned).toEqual([])
+      const error = errorOf(outcome as { ok: boolean; error?: string })
+      expect(error).toContain('the confinement launcher is being installed')
+      expect(error).toContain('Retry in a moment')
+      expect(error).toContain(`bash ${PLUGIN_ROOT}/bin/codemode-launcher-shim install`)
+    })
+  }
+
+  test('the lock of another version does not read as an install under way', async () => {
+    const { outcome } = await runConfined({ directories: [`${HOME}/.local/share/codemode-launcher/0.14.0.lock`] })
+    expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('the confinement launcher is not installed')
+  })
+
+  test('a launcher already found runs the script while an install holds the lock', async () => {
+    const { outcome, spawned } = await runConfined({ executable: [LOCAL_LAUNCHER], directories: [INSTALL_LOCK] })
+    expect(outcome.ok).toBe(true)
+    expect(spawned[0]?.argv[0]).toBe(LOCAL_LAUNCHER)
   })
 
   test('an exit 125 with the launcher refusal line names the confinement and carries its reason', async () => {
@@ -4116,10 +4194,50 @@ describe('a run with no launcher or a refusing one', () => {
       post: async () => ({ status: 204, ok: true, headers: {}, text: '' }),
       publish: async () => undefined,
       now: async () => 1_000,
-      sleep: async () => undefined,
+      sleep: onlyShortWaitsPass,
     }
     const outcome = await new CodemodeBridge(host as never, 1_000).run('the script', 'run-1')
     expect(errorOf(outcome as { ok: boolean; error?: string })).toContain('the environment is unreadable')
+  })
+})
+
+describe('the waits the bridge asks of its host', () => {
+  const readThenDone = [confinedListening, line({ type: 'call', id: 1, tool: 'Read', input: { file_path: '/a' } }), done('ok')]
+
+  test('the waits that lose to the lookup and to the socket check are aborted', async () => {
+    const waits: NonNullable<ConfinedPlan['waits']> = []
+    const { outcome } = await runConfined({ executable: [LOCAL_LAUNCHER], pieces: readThenDone, waits })
+    expect(outcome).toEqual({ ok: true, output: 'ok' })
+    expect(waits.filter(wait => wait.ms === 10_000).map(wait => wait.signal?.aborted)).toEqual([true, true])
+  })
+
+  test('a host that cannot wait refuses the lookup with that reason and starts no child', async () => {
+    const { outcome, spawned } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      sleep: async () => {
+        throw new Error('no timer')
+      },
+    })
+    expect(spawned).toEqual([])
+    expect(outcome).toEqual({
+      ok: false,
+      error: 'codemode refused the script: the confinement launcher could not be looked up: the bridge could not wait for the check: no timer',
+    })
+  })
+
+  test('a host that cannot wait for the socket check refuses the run with that reason, not with a time out', async () => {
+    let bounds = 0
+    const { outcome, posts } = await runConfined({
+      executable: [LOCAL_LAUNCHER],
+      pieces: readThenDone,
+      realPath: path => (path === RUN_SOCKET ? new Promise<never>(() => {}) : path),
+      // The first bound is the lookup's, the second the socket check's.
+      sleep: ms => (ms === 10_000 && ++bounds === 2 ? Promise.reject(new Error('no timer')) : onlyShortWaitsPass(ms)),
+    })
+    const error = errorOf(outcome as { ok: boolean; error?: string })
+    expect(error).toContain('the bridge could not wait for the check: no timer')
+    expect(error).not.toContain('within 10 seconds')
+    expect(posts).toEqual([])
   })
 })
 
@@ -4880,6 +4998,41 @@ describe('the launcher and the output file through the registered hook', () => {
     expect(reply.deny).toContain(PINNED_LAUNCHER)
   })
 
+  const UNDER_WAY = 'the confinement launcher is being installed'
+  const NOT_INSTALLED = 'the confinement launcher is not installed'
+
+  for (const [name, lock, minutes, line] of [
+    ['an install lock 9 minutes old', { directories: [INSTALL_LOCK] }, 9, UNDER_WAY],
+    ['an install lock 11 minutes old', { directories: [INSTALL_LOCK] }, 11, NOT_INSTALLED],
+    ['no install lock', {}, 0, NOT_INSTALLED],
+    ['an install lock that cannot be looked at', { directories: [INSTALL_LOCK], statFails: true }, 0, NOT_INSTALLED],
+  ] as const) {
+    test(`on Linux with ${name} the refusal says ${line === UNDER_WAY ? 'an install is under way' : 'how to install'}`, async ($, on) => {
+      const stand = standIn(on, { pieces: [confinedListening, done('ok')], platform: 'Linux\n', hostEnv: { HOME }, ...lock })
+      const clock = await newSession($, on)
+      await clock.advance(minutes * 60_000)
+      const reply = await callCodemode($)
+      expect(stand.spawned).toEqual([])
+      expect(reply.deny).toContain(line)
+      expect(reply.deny).toContain('/bin/codemode-launcher-shim install')
+    })
+  }
+
+  test('the plugin hands the engine the signal that ends each losing wait', async ($, on) => {
+    const boundSignals: AbortSignal[] = []
+    standIn(on, {
+      pieces: [confinedListening, call(1, 'Read', { file_path: '/a' }), { waitForPosts: 1 }, done('ok')],
+      platform: 'Linux\n',
+      hostEnv: { HOME },
+      executables: [PINNED_LAUNCHER],
+      boundSignals,
+    })
+    await newSession($, on)
+    const reply = await callCodemode($)
+    expect(reply.result).toBe('ok')
+    expect(boundSignals.map(signal => signal.aborted)).toEqual([true, true])
+  })
+
   test('the host removes no run directory: the launcher does', async ($, on) => {
     const socket = '/scratch/codemode-run-aB3dE9/bridge.sock'
     const stand = standIn(on, {
@@ -5098,6 +5251,41 @@ describe('the launcher and the output file through the registered hook', () => {
     const run = await startHeld($, on, { ...UNDER_SCRATCH, pieces: [scratchListening, done('ok')] }, unanswered)
     expect(run.isBack()).toBe(true)
     expect((await run.reply).result).toBe('ok')
+  })
+
+  const LOOKUP_NOT_ANSWERED = 'the confinement launcher could not be looked up: it did not answer within 10 seconds'
+
+  for (const [name, extra] of [
+    ['uname -s', { unanswered: 'uname' }],
+    ['the read of HOME', { unansweredVariable: 'HOME' }],
+    ['the read of the plugin manifest', { unanswered: 'manifest' }],
+    ['the check of the launcher file', { unanswered: 'test' }],
+  ] as const) {
+    test(`a lookup held by ${name} that never answers refuses the run at 10 seconds and starts no child`, async ($, on) => {
+      const run = await startHeld($, on, { ...UNDER_SCRATCH, ...extra, pieces: [scratchListening, done('ok')] }, async () => SCRATCH_SOCKET)
+      await run.clock.advance(9_999)
+      expect(run.isBack()).toBe(false)
+      await run.clock.advance(1)
+      expect(run.isBack()).toBe(true)
+      expect((await run.reply).deny).toContain(LOOKUP_NOT_ANSWERED)
+      expect(run.stand.spawned).toEqual([])
+    })
+  }
+
+  test('a lookup that answers after 9.9 seconds starts the child through the launcher', async ($, on) => {
+    let clock: MockClock | undefined
+    const stand = standIn(on, {
+      ...UNDER_SCRATCH,
+      pieces: [scratchListening, done('ok')],
+      unameWaits: async () => clock?.sleep(9_900),
+    })
+    clock = await newSession($, on)
+    const reply = callCodemode($)
+    await clock.settle()
+    expect(stand.spawned).toEqual([])
+    await clock.advance(9_900)
+    expect((await reply).result).toBe('ok')
+    expect(stand.spawned[0]?.argv[0]).toBe(PINNED_LAUNCHER)
   })
 
   // `/codemode-run-aB3dE9/bridge.sock` takes 32 bytes, so the resolved TMPDIR takes the rest of the length.

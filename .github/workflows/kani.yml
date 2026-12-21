@@ -1,0 +1,34 @@
+name: Kani
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - launcher/**
+      - docs/architecture/codemode-child-lifecycle.md
+      - .github/workflows/kani.yml
+  pull_request:
+    paths:
+      - launcher/**
+      - docs/architecture/codemode-child-lifecycle.md
+      - .github/workflows/kani.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Installed by hand rather than with model-checking/kani-github-action, whose action.yml takes
+      # dtolnay/rust-toolchain@stable, a branch nobody pinned. Kani verifies with its own pinned nightly,
+      # which cargo kani setup installs; this toolchain only builds the installer.
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
+      - run: cargo install kani-verifier --version 0.68.0 --locked
+      - run: cargo kani setup
+      - run: cargo kani --manifest-path launcher/Cargo.toml

@@ -3,3 +3,6 @@
 pub mod lifecycle;
 pub mod policy;
 pub mod system;
+
+#[cfg(all(kani, target_os = "linux"))]
+mod proofs;

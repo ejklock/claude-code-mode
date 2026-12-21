@@ -1,6 +1,7 @@
 //! The decisions the launcher enforces, free of operating-system calls: which syscalls the seccomp filter refuses
 //! and which paths the command may read.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -258,16 +259,17 @@ pub fn build_read_list(sources: &ReadSources<'_>) -> Result<Vec<PathBuf>, ReadLi
     if !is_normalized(sources.home) {
         return Err(ReadListError::HomeNotUsable(sources.home.to_path_buf()));
     }
+    let home = normal_components(sources.home);
     let mut list: Vec<PathBuf> = Vec::new();
     let given =
         std::iter::once(sources.prefix).chain(sources.requested.iter().map(PathBuf::as_path));
     for path in given {
-        check_entry(sources.home, path)?;
+        check_entry(&home, path)?;
         push_once(&mut list, path);
     }
     for path in sources.system {
-        check_entry(sources.home, path)?;
-        if path.starts_with(sources.home) {
+        check_entry(&home, path)?;
+        if lies_under(&home, &normal_components(path)) {
             return Err(ReadListError::SystemPathUnderHome(path.clone()));
         }
         push_once(&mut list, path);
@@ -275,17 +277,64 @@ pub fn build_read_list(sources: &ReadSources<'_>) -> Result<Vec<PathBuf>, ReadLi
     Ok(list)
 }
 
-fn check_entry(home: &Path, path: &Path) -> Result<(), ReadListError> {
+fn check_entry(home: &[&OsStr], path: &Path) -> Result<(), ReadListError> {
     if !is_normalized(path) {
         return Err(ReadListError::NotNormalized(path.to_path_buf()));
     }
-    if path == Path::new("/") {
-        return Err(ReadListError::Root);
+    match entry_fault(home, &normal_components(path)) {
+        Some(EntryFault::Root) => Err(ReadListError::Root),
+        Some(EntryFault::CoversHome) => Err(ReadListError::CoversHome(path.to_path_buf())),
+        None => Ok(()),
     }
-    if home.starts_with(path) {
-        return Err(ReadListError::CoversHome(path.to_path_buf()));
+}
+
+/// The names in a normalized path, without the root.
+fn normal_components(path: &Path) -> Vec<&OsStr> {
+    path.components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What is wrong with a read entry, judged on the components below the root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryFault {
+    /// The entry has no components: it is the root.
+    Root,
+    /// The entry is the home directory or an ancestor of it.
+    CoversHome,
+}
+
+/// Judge a read entry by its components alone.
+///
+/// # Arguments
+/// * `home` - The components of the home directory below the root.
+/// * `entry` - The components of the entry below the root.
+///
+/// # Returns
+/// The fault of the entry, or `None` when it is neither the root nor the home directory nor an ancestor of it.
+pub(crate) fn entry_fault<T: PartialEq>(home: &[T], entry: &[T]) -> Option<EntryFault> {
+    if entry.is_empty() {
+        Some(EntryFault::Root)
+    } else if home.starts_with(entry) {
+        Some(EntryFault::CoversHome)
+    } else {
+        None
     }
-    Ok(())
+}
+
+/// Whether a path is the home directory or lies below it, by components.
+///
+/// # Arguments
+/// * `home` - The components of the home directory below the root.
+/// * `path` - The components of the path below the root.
+///
+/// # Returns
+/// `true` when `home` is `path` or an ancestor of it.
+pub(crate) fn lies_under<T: PartialEq>(home: &[T], path: &[T]) -> bool {
+    path.starts_with(home)
 }
 
 fn is_normalized(path: &Path) -> bool {
@@ -556,6 +605,24 @@ mod tests {
     }
 
     #[test]
+    fn the_root_or_an_ancestor_of_the_home_in_the_system_paths_is_refused() {
+        let with_system = |system: &str| {
+            build_read_list(&ReadSources {
+                home: Path::new("/home/owner"),
+                prefix: Path::new("/usr"),
+                requested: &[],
+                system: &paths(&[system]),
+            })
+        };
+
+        assert_eq!(with_system("/"), Err(ReadListError::Root));
+        assert_eq!(
+            with_system("/home"),
+            Err(ReadListError::CoversHome(PathBuf::from("/home")))
+        );
+    }
+
+    #[test]
     fn the_home_directory_itself_is_refused() {
         assert_eq!(
             build("/home/owner", "/usr", &["/home/owner"]),
@@ -651,5 +718,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_entry_with_no_components_is_the_root() {
+        assert_eq!(entry_fault(&["home", "owner"], &[]), Some(EntryFault::Root));
+        assert_eq!(entry_fault::<&str>(&[], &[]), Some(EntryFault::Root));
+    }
+
+    #[test]
+    fn an_entry_that_is_the_home_or_an_ancestor_of_it_covers_the_home() {
+        let home = ["home", "owner", "work"];
+
+        assert_eq!(entry_fault(&home, &home), Some(EntryFault::CoversHome));
+        assert_eq!(
+            entry_fault(&home, &["home", "owner"]),
+            Some(EntryFault::CoversHome)
+        );
+        assert_eq!(entry_fault(&home, &["home"]), Some(EntryFault::CoversHome));
+    }
+
+    #[test]
+    fn an_entry_below_the_home_or_beside_it_is_not_at_fault() {
+        let home = ["home", "owner"];
+
+        assert_eq!(entry_fault(&home, &["home", "owner", "work"]), None);
+        assert_eq!(entry_fault(&home, &["home", "other"]), None);
+        assert_eq!(entry_fault(&home, &["usr"]), None);
+        assert_eq!(entry_fault(&[], &["usr"]), None);
+    }
+
+    #[test]
+    fn a_path_lies_under_the_home_when_the_home_is_its_ancestor_or_itself() {
+        let home = ["home", "owner"];
+
+        assert!(lies_under(&home, &["home", "owner"]));
+        assert!(lies_under(&home, &["home", "owner", "work"]));
+        assert!(!lies_under(&home, &["home"]));
+        assert!(!lies_under(&home, &["home", "other", "work"]));
     }
 }

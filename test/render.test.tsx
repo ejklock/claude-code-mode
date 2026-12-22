@@ -49,6 +49,8 @@ function child(on: On, pieces: Piece[]): void {
 
 type Host = {
   runs: () => CodemodeRun[]
+  /** Resolves once the first run is published with this many calls: a call does not wait for its own drawing. */
+  drawn: (calls: number) => Promise<void>
   seed: (runs: CodemodeRun[]) => void
   clock: ReturnType<typeof mock.clock>
 }
@@ -60,6 +62,8 @@ type Host = {
  */
 function host(on: On): Host {
   const held = new Map<string, { value: unknown; version: number }>()
+  const runs = (): CodemodeRun[] => (held.get('codemode/runs/')?.value ?? []) as CodemodeRun[]
+  let waiting: (() => void)[] = []
   const slot = (e: { plugin: string; key: string; id?: string }): string => `${e.plugin}/${e.key}/${e.id ?? ''}`
   on('state.get', (_$, e) => ({ value: held.get(slot(e)) ?? { value: undefined, version: 0 } }))
   on('state.set', (_$, e) => {
@@ -68,6 +72,9 @@ function host(on: On): Host {
       return { value: { isSet: false as const, version: current.version } }
     }
     held.set(slot(e), { value: e.value, version: current.version + 1 })
+    const woken = waiting
+    waiting = []
+    for (const wake of woken) wake()
     return { value: { isSet: true as const, version: current.version + 1 } }
   })
   on('ui.render', (_$, e) => ({ type: 'Text', children: [`ENGINE-DRAWN ${e.component}`] }))
@@ -76,7 +83,10 @@ function host(on: On): Host {
     decision: (e.input as { command?: unknown }).command === 'printenv TMPDIR' ? ('deny' as const) : ('allow' as const),
   }))
   return {
-    runs: () => (held.get('codemode/runs/')?.value ?? []) as CodemodeRun[],
+    runs,
+    drawn: async calls => {
+      while ((runs()[0]?.calls.length ?? 0) < calls) await new Promise<void>(wake => waiting.push(wake))
+    },
     seed: runs => held.set('codemode/runs/', { value: runs, version: 1 }),
     clock: mock.clock(on, { now: 1_000 }),
   }
@@ -236,6 +246,7 @@ describe('the live call list', () => {
 
     const finished = runCodemode($)
     await entered.opened
+    await stand.drawn(1)
     const id = runId(stand)
     for (const ui of await rowOnBoth($, id, true)) {
       const row = await ui.find({ key: 'call-1' })
@@ -309,6 +320,7 @@ describe('the live call list', () => {
 
     const finished = runCodemode($)
     await Promise.all([entered.read.opened, entered.bash.opened])
+    await stand.drawn(2)
     for (const ui of await rowOnBoth($, runId(stand), true)) {
       const first = await ui.find({ key: 'call-1' })
       const second = await ui.find({ key: 'call-2' })

@@ -51,3 +51,4 @@
 * [0044 — One command releases the plugin, and main moves only after the release is published](0044-one-command-releases-the-plugin-and-main-moves-only-after-the-release-is-published.md) - closed
 * [0045 — The first script of a session starts without a hidden Bash call, and nested calls do not wait for the progress drawing](0045-the-first-script-of-a-session-starts-without-a-hidden-bash-call-and-nested-calls-do-not-wait-for-the-progress-drawing.md) - closed
 * [0046 — A launcher that disappears during a session is refused with the line that says how to install it](0046-a-launcher-that-disappears-during-a-session-is-refused-with-the-line-that-says-how-to-install-it.md) - closed
+* [0047 — The mods API declarations and the CI versions follow the Claude Code the plugin runs on](0047-the-mods-api-declarations-and-the-ci-versions-follow-the-claude-code-the-plugin-runs-on.md) - closed

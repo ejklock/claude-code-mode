@@ -209,7 +209,7 @@ export async function lookUpLauncher(environment: LauncherEnvironment, host: Omi
  * What a session learned of how its runs start, so a run after the first spawns no probe. The platform is kept once
  * it is known, and a launcher once it is found; a lookup that found none is not kept, so a launcher installed later
  * in the session is picked up by the next run. A launcher deleted after it was kept makes the spawn fail, which
- * refuses that run and drops the kept launcher. The resolved temporary directory is kept too.
+ * refuses that run, drops the kept launcher and looks for one again. The resolved temporary directory is kept too.
  */
 export class LauncherCache {
   private platform: Platform | undefined

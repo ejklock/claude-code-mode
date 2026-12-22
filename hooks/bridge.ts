@@ -736,9 +736,27 @@ export class CodemodeBridge {
       return 'killed by the mod'
     } catch (error) {
       // The engine rejects the first read of a child that cannot start: the launcher kept for the session may be gone.
-      if (state.confined && !hasStarted) this.host.launcher?.forget()
-      recordProblem(state, `the codemode child could not run: ${errorMessage(error)}`)
+      const gone = state.confined && !hasStarted ? await this.launcherGoneLine() : undefined
+      recordProblem(state, gone ?? `the codemode child could not run: ${errorMessage(error)}`)
       return 'did not start'
+    }
+  }
+
+  /**
+   * Drops the launcher the session kept and looks it up again, to tell one that is gone from one that failed to start.
+   *
+   * @returns {Promise<string | undefined>} The refusal that says how to install it, when no launcher is found;
+   *   `undefined` when one is there or the lookup gave no answer, so the error of the start stands.
+   */
+  private async launcherGoneLine(): Promise<string | undefined> {
+    const { launcher, pluginRoot } = this.host
+    if (launcher === undefined) return undefined
+    launcher.forget()
+    try {
+      const looked = await this.withinBound(launcher.lookUp(), 'it did not answer')
+      return looked.answered && looked.value.kind === 'missing' ? missingLauncherLine(looked.value, pluginRoot) : undefined
+    } catch {
+      return undefined
     }
   }
 

@@ -3,7 +3,7 @@ type: Issue
 title: A script that escapes the QuickJS VM lands in a confined process with no network and no access to the owner's files
 description: A Rust launcher confines the existing codemode child with Landlock and seccomp, so an escape from QuickJS and its wasm instance cannot reach credentials or the network.
 owner: Evaldo Klock
-status: open
+status: closed
 timestamp: 2026-12-21T15:10:22Z
 ---
 
@@ -121,3 +121,22 @@ timestamp: 2026-12-21T15:10:22Z
 - S6: the session measures the launcher's added cost per run with `scripts/overhead.ts` against A4's 10 ms | files: none | after: S4, S7 (done 2026-12-21)
 - S8: seccomp denies the setxattr and removexattr families and `file_setattr` with EPERM, so a POSIX ACL cannot change the mode of a file, proved by real-process tests, the sweep and the Kani harness | files: launcher/src/policy.rs, launcher/src/proofs.rs, launcher/src/system.rs, launcher/tests/confinement.rs, README.md, docs/architecture/codemode-child-lifecycle.md (by the session) | after: S7 (done 2026-12-21)
 - Combined flow, after S4 and S5: `scripts/install-check.sh` installs the pinned launcher, then `node scripts/e2e.ts` runs a script through it in a real session.
+
+### Outcome
+
+Delivered on 2026-12-21 in `84228d2`, `d737f88`, `66e1408`, `3e85ed0`, `b57df75`, `79a53e7`, `022c579`, `bc81df7` and `2016521`. On Linux each codemode child starts through `codemode-launcher`, which applies Landlock and seccomp and then runs Node in the same process. A script that escapes the QuickJS VM cannot read outside the read list, cannot make a network socket or connect one, and cannot change the mode, owner, times, attributes or ACL of any file. Without the launcher, or without Landlock, codemode refuses the script and says why.
+
+Proofs on the final tree:
+
+- A1, A2: 59 confinement tests in real processes, and the refusal tests of the plugin suite.
+- A3: `node scripts/e2e.ts 'confined child'`, 7 of 7, with `Seccomp: 2` and `NoNewPrivs: 1`.
+- A4: the launcher adds 0.7 ms per run at the paired median (95% CI -5.9 to 7.6), under 10 ms.
+- A5: TLC finds no error in 7 states, and each of 4 mutants breaks its own property.
+- A6: `cargo kani` proves 4 of 4 harnesses; a policy without one rule fails; the view and the stage enum are compared by 9 tests.
+- A7: `npm test` 582 pass, `plugin test` 620 pass on Claude Code 2.1.291, the launcher's `cargo test`, `npm run typecheck`, `se-gates check` and `living-docs check docs` pass.
+
+The full `node scripts/e2e.ts` passed 75 of 76 checks. The one that failed, in `mcp arguments loaded`, checks that the model calls ToolSearch before its first call of an MCP tool; repeated alone it passed in 1 of 3 runs, and this issue changed no text that guides that choice.
+
+Not proved yet: the release path (the attested download of the launcher) needs a new release, because `v0.15.0` was tagged without the launcher; the CI jobs have not run, because the branch is not pushed; the aarch64 build has not been compiled.
+
+Left open, each in the Decision: macOS still runs the child unconfined; a confined child can take a free abstract socket name; inode flags of files on the read list; user namespaces with the new mount API on hosts that do not restrict them.

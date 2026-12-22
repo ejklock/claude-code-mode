@@ -10,7 +10,6 @@
 * [0016 — The codemode tool declares the four MCP tool hints once the mods API takes them, and a check tells the day it does](0016-the-codemode-tool-declares-the-four-mcp-tool-hints-once-the-mods-api-takes-them-and-a-check-tells-the-day-it-does.md) - open
 * [0033 — The guideline steers inline Python and Node data scripts into JavaScript codemode, measured after 30 days](0033-the-guideline-steers-inline-python-and-node-data-scripts-into-javascript-codemode-measured-after-30-days.md) - open
 * [0038 — The codemode child refuses a node older than 22.19 with a clear line and a nodePath option picks the node](0038-the-codemode-child-refuses-a-node-older-than-22-19-with-a-clear-line-and-a-nodepath-option-picks-the-node.md) - open
-* [0043 — A script that escapes the QuickJS VM lands in a confined process with no network and no access to the owner's files](0043-a-script-that-escapes-the-quickjs-vm-lands-in-a-confined-process-with-no-network-and-no-access-to-the-owner-s-files.md) - open
 
 ## Closed
 
@@ -48,3 +47,4 @@
 * [0040 — pi-codemode moves from 1.7.0 to 1.10.0, whose only declared change is support for namespaces whose tools arrive while a script runs](0040-pi-codemode-moves-from-1-7-0-to-1-10-0-whose-only-declared-change-is-support-for-namespaces-whose-tools-arrive-while-a-script-runs.md) - closed
 * [0041 — A script finds tools through pi-codemode's discovery globals and the per-request tool sections shrink](0041-a-script-finds-tools-through-pi-codemode-s-discovery-globals-and-the-per-request-tool-sections-shrink.md) - closed
 * [0042 — A script's call to a tool of an MCP server still connecting waits for the server instead of failing as an unknown tool](0042-a-script-s-call-to-a-tool-of-an-mcp-server-still-connecting-waits-for-the-server-instead-of-failing-as-an-unknown-tool.md) - closed
+* [0043 — A script that escapes the QuickJS VM lands in a confined process with no network and no access to the owner's files](0043-a-script-that-escapes-the-quickjs-vm-lands-in-a-confined-process-with-no-network-and-no-access-to-the-owner-s-files.md) - closed

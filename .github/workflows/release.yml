@@ -1,8 +1,10 @@
 name: Release
 
-# Push a tag vX.Y.Z equal to the version in package.json, .claude-plugin/plugin.json,
-# shim/Cargo.toml, launcher/Cargo.toml and the two shims in bin/. The release job runs the checks
-# and creates a draft. Each binary job attaches codemode-nudge-TARGET and its .sha256, and each
+# scripts/release.sh pushes the tag vX.Y.Z and moves main to it once this workflow published the
+# release. The tag equals the version in package.json, .claude-plugin/plugin.json, shim/Cargo.toml,
+# launcher/Cargo.toml and the two shims in bin/. The tests do not run again here: the release job
+# refuses a tagged commit unless it changes only the version on top of a commit of main that CI
+# passed. Then it creates a draft. Each binary job attaches codemode-nudge-TARGET and its .sha256, and each
 # Linux one also codemode-launcher-TARGET, its .sha256 and the bundle of its signed build
 # provenance (.sigstore.json). The verify job publishes the draft only when every asset is present,
 # its checksum matches and each launcher passes the provenance check an install runs on it, which
@@ -19,27 +21,27 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    # actions: read lets the check read the CI runs of main.
     permissions:
       contents: write
+      actions: read
     steps:
+      # The whole history, so the check can tell that the parent commit is on main.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 26
-          cache: npm
       - name: Check the tag matches every pinned version
         env:
           TAG: ${{ github.ref_name }}
         run: bash scripts/check-version.sh "$TAG"
-      - run: npm ci
-      - run: npm run typecheck
-      # npm test runs the child through the launcher, which it does not skip under CI.
-      - run: cargo build --release --locked --manifest-path launcher/Cargo.toml
-      - run: npm test
-      - run: cargo test --locked --manifest-path shim/Cargo.toml
-      - run: cargo test --locked --manifest-path launcher/Cargo.toml
-      - run: npx -y @anthropic-ai/claude-code@2.1.291 plugin validate .
-      - run: npx -y @anthropic-ai/claude-code@2.1.291 plugin test .
+      - name: Check the commit changes only the version on top of a tested commit of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: bash scripts/check-release-commit.sh "$TAG"
       - name: Create the draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

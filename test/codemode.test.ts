@@ -91,7 +91,7 @@ type StandIn = {
   childrenClosed: number
 }
 
-const PLUGIN_VERSION = '0.16.0'
+const PLUGIN_VERSION = '1.2.3'
 const SAVED_DIRECTORY = '/stand-in/codemode-output-AbC123'
 
 const processResult = (stdout: string, exitCode = 0) => ({

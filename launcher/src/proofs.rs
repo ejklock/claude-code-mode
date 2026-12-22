@@ -147,6 +147,12 @@ mod socket_calls {
     #[cfg(not(target_arch = "x86_64"))]
     const X32: i64 = 0;
 
+    /// The calls libc does not number, written out from the kernel's syscall tables so the expectation does not read
+    /// the policy.
+    const SETXATTRAT: i64 = 463;
+    const REMOVEXATTRAT: i64 = 466;
+    const FILE_SETATTR: i64 = 469;
+
     pub fn creates_a_socket(syscall: i64) -> bool {
         syscall == libc::SYS_socket
             || syscall == libc::SYS_socketpair
@@ -163,8 +169,9 @@ mod socket_calls {
             || changes_metadata(syscall)
     }
 
-    /// Whether the call changes the mode, the owner or the times of a file: the chmod, chown and utimes families,
-    /// with their x32 numbers on x86-64.
+    /// Whether the call changes the mode, the owner, the times, the extended attributes or the inode flags of a file:
+    /// the chmod, chown, utimes, setxattr and removexattr families and `file_setattr`, with their x32 numbers on
+    /// x86-64.
     pub fn changes_metadata(syscall: i64) -> bool {
         let number = syscall & !X32;
         matches!(
@@ -176,6 +183,23 @@ mod socket_calls {
                 | libc::SYS_fchownat
                 | libc::SYS_utimensat
         ) || is_an_older_metadata_call(number)
+            || changes_attributes(number)
+    }
+
+    /// The setxattr and removexattr families and `file_setattr`.
+    fn changes_attributes(number: i64) -> bool {
+        matches!(
+            number,
+            libc::SYS_setxattr
+                | libc::SYS_lsetxattr
+                | libc::SYS_fsetxattr
+                | SETXATTRAT
+                | libc::SYS_removexattr
+                | libc::SYS_lremovexattr
+                | libc::SYS_fremovexattr
+                | REMOVEXATTRAT
+                | FILE_SETATTR
+        )
     }
 
     /// The members of the three families that only the older syscall tables number.
@@ -208,11 +232,11 @@ fn is_unix_stream(arguments: [u64; 6]) -> bool {
 }
 
 /// For every syscall number and every value of the six arguments, the policy lets through a socket or socket pair
-/// exactly when it is an `AF_UNIX` stream socket, refuses `connect`, `io_uring_setup` and the chmod, chown and utimes
-/// families, and lets any other call through.
+/// exactly when it is an `AF_UNIX` stream socket, refuses `connect`, `io_uring_setup`, the chmod, chown, utimes,
+/// setxattr and removexattr families and `file_setattr`, and lets any other call through.
 #[cfg(target_os = "linux")]
 #[kani::proof]
-#[kani::unwind(40)]
+#[kani::unwind(60)]
 fn only_unix_stream_sockets_and_no_connect_are_allowed() {
     let syscall: i64 = kani::any();
     let arguments: [u64; 6] = kani::any();
@@ -231,7 +255,7 @@ fn only_unix_stream_sockets_and_no_connect_are_allowed() {
 /// metadata among these, and any other.
 #[cfg(target_os = "linux")]
 #[kani::proof]
-#[kani::unwind(40)]
+#[kani::unwind(60)]
 fn the_socket_proof_reaches_every_kind_of_syscall() {
     let syscall: i64 = kani::any();
     kani::cover!(socket_calls::creates_a_socket(syscall));

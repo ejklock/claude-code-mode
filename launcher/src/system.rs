@@ -771,7 +771,9 @@ mod kernel {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::policy::{Condition, allows_syscall};
+        use crate::policy::{
+            Condition, SYS_FILE_SETATTR, SYS_REMOVEXATTRAT, SYS_SETXATTRAT, allows_syscall,
+        };
         use std::os::fd::AsRawFd;
 
         #[test]
@@ -987,6 +989,15 @@ mod kernel {
             #[cfg(target_arch = "x86_64")]
             libc::SYS_futimesat,
             libc::SYS_utimensat,
+            libc::SYS_setxattr,
+            libc::SYS_lsetxattr,
+            libc::SYS_fsetxattr,
+            SYS_SETXATTRAT,
+            libc::SYS_removexattr,
+            libc::SYS_lremovexattr,
+            libc::SYS_fremovexattr,
+            SYS_REMOVEXATTRAT,
+            SYS_FILE_SETATTR,
             #[cfg(target_arch = "x86_64")]
             x32(libc::SYS_chmod),
             #[cfg(target_arch = "x86_64")]
@@ -1011,6 +1022,24 @@ mod kernel {
             x32(libc::SYS_futimesat),
             #[cfg(target_arch = "x86_64")]
             x32(libc::SYS_utimensat),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_setxattr),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_lsetxattr),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_fsetxattr),
+            #[cfg(target_arch = "x86_64")]
+            x32(SYS_SETXATTRAT),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_removexattr),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_lremovexattr),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_fremovexattr),
+            #[cfg(target_arch = "x86_64")]
+            x32(SYS_REMOVEXATTRAT),
+            #[cfg(target_arch = "x86_64")]
+            x32(SYS_FILE_SETATTR),
         ];
 
         /// Argument patterns for the syscalls the policy does not look into: zeros, all ones, one and an invalid

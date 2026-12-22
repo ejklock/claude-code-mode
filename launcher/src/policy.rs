@@ -46,6 +46,15 @@ pub const DENIED_ERRNO: i32 = libc::EPERM;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const X32_SYSCALL_BIT: i64 = 0x4000_0000;
 
+// libc does not number these three calls. The kernel's syscall tables give each the same number on every target built
+// here: `asm/unistd_64.h` and `asm/unistd_x32.h` (with the x32 bit) on x86-64, `asm-generic/unistd.h` on aarch64.
+#[cfg(target_os = "linux")]
+pub(crate) const SYS_SETXATTRAT: i64 = 463;
+#[cfg(target_os = "linux")]
+pub(crate) const SYS_REMOVEXATTRAT: i64 = 466;
+#[cfg(target_os = "linux")]
+pub(crate) const SYS_FILE_SETATTR: i64 = 469;
+
 #[cfg(target_os = "linux")]
 const AF_UNIX: u32 = libc::AF_UNIX as u32;
 
@@ -102,9 +111,10 @@ const fn refused(syscall: i64) -> DenyRule {
 /// `sendto()` on it reaches a path without `connect()`. `io_uring_setup` is refused because io_uring can open sockets
 /// without `socket()`.
 ///
-/// The chmod, chown and utimes families are refused for every path, the run directory included: Landlock does not
-/// cover the mode, the owner or the times of a file, and seccomp cannot read a path. Some targets number only part of
-/// each family.
+/// The chmod, chown, utimes, setxattr and removexattr families and `file_setattr` are refused for every path, the run
+/// directory included: Landlock does not cover the mode, the owner, the times, the extended attributes or the inode
+/// flags of a file, and seccomp cannot read a path or an attribute name. Setting an access ACL, itself an extended
+/// attribute, changes a file's mode. Some targets number only part of each family.
 #[cfg(target_os = "linux")]
 pub const DENY_RULES: &[DenyRule] = &[
     DenyRule {
@@ -179,6 +189,15 @@ pub const DENY_RULES: &[DenyRule] = &[
     #[cfg(target_arch = "x86_64")]
     refused(libc::SYS_futimesat),
     refused(libc::SYS_utimensat),
+    refused(libc::SYS_setxattr),
+    refused(libc::SYS_lsetxattr),
+    refused(libc::SYS_fsetxattr),
+    refused(SYS_SETXATTRAT),
+    refused(libc::SYS_removexattr),
+    refused(libc::SYS_lremovexattr),
+    refused(libc::SYS_fremovexattr),
+    refused(SYS_REMOVEXATTRAT),
+    refused(SYS_FILE_SETATTR),
     #[cfg(target_arch = "x86_64")]
     refused(libc::SYS_chmod | X32_SYSCALL_BIT),
     #[cfg(target_arch = "x86_64")]
@@ -203,6 +222,24 @@ pub const DENY_RULES: &[DenyRule] = &[
     refused(libc::SYS_futimesat | X32_SYSCALL_BIT),
     #[cfg(target_arch = "x86_64")]
     refused(libc::SYS_utimensat | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_setxattr | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_lsetxattr | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_fsetxattr | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(SYS_SETXATTRAT | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_removexattr | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_lremovexattr | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_fremovexattr | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(SYS_REMOVEXATTRAT | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(SYS_FILE_SETATTR | X32_SYSCALL_BIT),
 ];
 
 /// Whether the seccomp filter lets a syscall through.

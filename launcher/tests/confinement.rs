@@ -1480,14 +1480,23 @@ fn run_directory_still_allows_a_socket_a_file_and_a_subdirectory() {
 
 /// Makes each raw syscall named as `name=number` after the first argument, on the file that argument names and on a
 /// file it creates in the run directory, and prints how each call ended. The file outside the read list cannot be
-/// opened for reading, so its descriptor is an `O_PATH` one.
+/// opened for reading, so its descriptor is an `O_PATH` one. The set calls write an access ACL that turns mode 600
+/// into 644, the remove calls name the attribute `user.kept`, and `file_setattr` sets the no-dump flag.
 const METADATA_PROBE: &str = r#"
-import ctypes, errno, os, sys
+import ctypes, errno, os, struct, sys
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 AT_FDCWD = -100
 MODE = 0o644
+UNDEFINED_ID = 0xffffffff
+ACL_NAME, KEPT_NAME = b'system.posix_acl_access', b'user.kept'
+ACL = struct.pack('<I', 2) + b''.join(
+    struct.pack('<HHI', tag, permissions, UNDEFINED_ID) for tag, permissions in ((0x01, 6), (0x04, 4), (0x20, 4)))
+ACL_BUFFER = ctypes.create_string_buffer(ACL, len(ACL))
+XATTR_ARGS = struct.pack('=QII', ctypes.addressof(ACL_BUFFER), len(ACL), 0)
+FS_XFLAG_NODUMP = 0x80
+FILE_ATTR = struct.pack('=QIIII', FS_XFLAG_NODUMP, 0, 0, 0, 0)
 
 outside = sys.argv[1]
 inside = os.environ['CODEMODE_RUN_DIR'] + '/inside'
@@ -1510,6 +1519,15 @@ for target, path, flags in (('outside', outside, os.O_PATH), ('inside', inside, 
         'utimes': (name, None),
         'futimesat': (AT_FDCWD, name, None),
         'utimensat': (AT_FDCWD, name, None, 0),
+        'setxattr': (name, ACL_NAME, ACL, len(ACL), 0),
+        'lsetxattr': (name, ACL_NAME, ACL, len(ACL), 0),
+        'fsetxattr': (descriptor, ACL_NAME, ACL, len(ACL), 0),
+        'setxattrat': (AT_FDCWD, name, 0, ACL_NAME, XATTR_ARGS, len(XATTR_ARGS)),
+        'removexattr': (name, KEPT_NAME),
+        'lremovexattr': (name, KEPT_NAME),
+        'fremovexattr': (descriptor, KEPT_NAME),
+        'removexattrat': (AT_FDCWD, name, 0, KEPT_NAME),
+        'file_setattr': (AT_FDCWD, name, FILE_ATTR, len(FILE_ATTR), 0),
     }
     for pair in sys.argv[2:]:
         call, number = pair.split('=')
@@ -1549,6 +1567,61 @@ const TIME_SYSCALLS: &[(&str, libc::c_long)] = &[
     ("utimensat", libc::SYS_utimensat),
 ];
 
+/// The syscalls that set an extended attribute of a file, an access ACL among them. libc has no constant for
+/// `setxattrat`.
+const ATTRIBUTE_SET_SYSCALLS: &[(&str, libc::c_long)] = &[
+    ("setxattr", libc::SYS_setxattr),
+    ("lsetxattr", libc::SYS_lsetxattr),
+    ("fsetxattr", libc::SYS_fsetxattr),
+    ("setxattrat", 463),
+];
+
+/// The syscalls that remove an extended attribute of a file. libc has no constant for `removexattrat`.
+const ATTRIBUTE_REMOVE_SYSCALLS: &[(&str, libc::c_long)] = &[
+    ("removexattr", libc::SYS_removexattr),
+    ("lremovexattr", libc::SYS_lremovexattr),
+    ("fremovexattr", libc::SYS_fremovexattr),
+    ("removexattrat", 466),
+];
+
+/// The syscall that changes the inode flags of a file named by path. libc has no constant for `file_setattr`.
+const INODE_FLAG_SYSCALLS: &[(&str, libc::c_long)] = &[("file_setattr", 469)];
+
+/// Gives a file the attribute `user.kept`, unless its file system holds no user attributes.
+fn set_kept_attribute(path: &Path) {
+    let file = std::ffi::CString::new(path_str(path)).expect("a path without NUL");
+    // SAFETY: both names are NUL-terminated and the value is one readable byte.
+    let result = unsafe {
+        libc::setxattr(
+            file.as_ptr(),
+            c"user.kept".as_ptr(),
+            b"1".as_ptr().cast(),
+            1,
+            0,
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    assert!(
+        result == 0 || error.raw_os_error() == Some(libc::EOPNOTSUPP),
+        "set the attribute: {error}"
+    );
+}
+
+/// The names of the extended attributes of a file, each ended by a NUL; none when its file system holds none.
+fn attribute_names(path: &Path) -> Vec<u8> {
+    let file = std::ffi::CString::new(path_str(path)).expect("a path without NUL");
+    let mut names = vec![0u8; 4096];
+    // SAFETY: the path is NUL-terminated and `names` is writable for the length given.
+    let length = unsafe { libc::listxattr(file.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+    let error = std::io::Error::last_os_error();
+    assert!(
+        length >= 0 || error.raw_os_error() == Some(libc::EOPNOTSUPP),
+        "list the attributes: {error}"
+    );
+    names.truncate(usize::try_from(length).unwrap_or(0));
+    names
+}
+
 /// The mode of a file and its access, modification and status change times, each in seconds and nanoseconds.
 fn mode_and_times(path: &Path) -> (u32, [i64; 6]) {
     let metadata = fs::metadata(path).expect("read the metadata");
@@ -1566,12 +1639,13 @@ fn mode_and_times(path: &Path) -> (u32, [i64; 6]) {
 }
 
 /// Runs the calls inside the confinement and checks that each fails with `EPERM`, on a file outside the read list and
-/// on one in the run directory, and that the outside file keeps its mode and times.
+/// on one in the run directory, and that the outside file keeps its mode, times and attribute names.
 fn assert_refused_on_every_file(calls: &[(&str, libc::c_long)]) {
     let setup = Setup::new();
     let outside = setup.outside("owner.txt");
     fs::write(&outside, "private").unwrap();
     fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    set_kept_attribute(&outside);
     let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
     fs::File::options()
         .write(true)
@@ -1583,7 +1657,7 @@ fn assert_refused_on_every_file(calls: &[(&str, libc::c_long)]) {
                 .set_modified(long_ago),
         )
         .unwrap();
-    let before = mode_and_times(&outside);
+    let before = (mode_and_times(&outside), attribute_names(&outside));
     let named: Vec<String> = calls
         .iter()
         .map(|(name, number)| format!("{name}={number}"))
@@ -1603,7 +1677,10 @@ fn assert_refused_on_every_file(calls: &[(&str, libc::c_long)]) {
         })
         .collect();
     assert_eq!(run.lines(), refused);
-    assert_eq!(mode_and_times(&outside), before);
+    assert_eq!(
+        (mode_and_times(&outside), attribute_names(&outside)),
+        before
+    );
 }
 
 #[test]
@@ -1619,6 +1696,63 @@ fn metadata_changes_of_the_owner_are_refused_with_eperm() {
 #[test]
 fn metadata_changes_of_the_times_are_refused_with_eperm() {
     assert_refused_on_every_file(TIME_SYSCALLS);
+}
+
+#[test]
+fn metadata_changes_that_set_an_access_acl_are_refused_with_eperm() {
+    assert_refused_on_every_file(ATTRIBUTE_SET_SYSCALLS);
+}
+
+#[test]
+fn metadata_changes_that_remove_an_attribute_are_refused_with_eperm() {
+    assert_refused_on_every_file(ATTRIBUTE_REMOVE_SYSCALLS);
+}
+
+#[test]
+fn metadata_changes_of_the_inode_flags_by_path_are_refused_with_eperm() {
+    assert_refused_on_every_file(INODE_FLAG_SYSCALLS);
+}
+
+/// Reads and lists the attributes of a file it creates in the run directory, and prints how each call ended.
+const ATTRIBUTE_READ_PROBE: &str = r#"
+import errno, os
+
+path = os.environ['CODEMODE_RUN_DIR'] + '/inside'
+with open(path, 'w') as created:
+    descriptor = created.fileno()
+    for call, read in (
+        ('getxattr', lambda: os.getxattr(path, 'user.absent')),
+        ('lgetxattr', lambda: os.getxattr(path, 'user.absent', follow_symlinks=False)),
+        ('fgetxattr', lambda: os.getxattr(descriptor, 'user.absent')),
+        ('listxattr', lambda: os.listxattr(path)),
+        ('llistxattr', lambda: os.listxattr(path, follow_symlinks=False)),
+        ('flistxattr', lambda: os.listxattr(descriptor)),
+    ):
+        try:
+            print(call, read())
+        except OSError as error:
+            print(call, errno.errorcode[error.errno])
+"#;
+
+#[test]
+fn metadata_reads_of_attributes_in_the_run_directory_answer_as_without_confinement() {
+    let setup = Setup::new();
+    let unconfined = Command::new("python3")
+        .args(["-c", ATTRIBUTE_READ_PROBE])
+        .env("CODEMODE_RUN_DIR", &setup.tmpdir)
+        .output()
+        .expect("run python3");
+    let expected = String::from_utf8(unconfined.stdout).expect("utf-8 output");
+    assert_eq!(expected.lines().count(), 6, "{expected}");
+
+    let run = run_launcher(
+        &["--", "python3", "-c", ATTRIBUTE_READ_PROBE],
+        &setup.home,
+        &setup.tmpdir,
+    );
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert_eq!(run.stdout, expected);
 }
 
 /// Fails the test, naming the right, when the running kernel has no Landlock, so a right that cannot be enforced is

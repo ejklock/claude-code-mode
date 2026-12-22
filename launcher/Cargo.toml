@@ -1,6 +1,6 @@
 [package]
 name = "codemode-launcher"
-version = "0.16.0"
+version = "0.16.1"
 edition = "2024"
 license = "MIT"
 description = "Runs a command confined by Landlock and seccomp, and refuses to run it when a confinement step cannot be applied."

@@ -5,9 +5,10 @@
 # exits 0, or exits 1 with one line. A download is installed only when its .sha256 sidecar matches
 # and gh accepts its build provenance, checked against the bundle released beside it. A download
 # that fails a check is refused, never replaced by a build. Without gh, when that check cannot run
-# (Sigstore not reachable, a download missing, any gh error that is not a failed verification), or
-# when the checked download does not run here, it builds the launcher of this checkout with cargo
-# instead, and fails as cargo does or when the build left no launcher where the mod reads it.
+# (no timeout to bound it, Sigstore not reachable, a download missing, any gh error that is not a
+# failed verification), or when the checked download does not run here, it builds the launcher of
+# this checkout with cargo instead, run from launcher/ with any earlier build removed, and fails as
+# cargo does or when the build left no launcher where the mod reads it.
 #
 # `codemode-launcher-shim background` (SessionStart) starts at most one background install of the
 # release, never builds, prints nothing and exits 0.
@@ -60,6 +61,7 @@ asset_name() {
 release_can_be_checked() {
 	command -v gh >/dev/null 2>&1 || { cannot_check "gh is not on PATH to check the download"; return; }
 	command -v curl >/dev/null 2>&1 || { cannot_check "curl is not on PATH to download the launcher"; return; }
+	command -v timeout >/dev/null 2>&1 || { cannot_check "timeout is not on PATH to bound the check"; return; }
 	asset_name >/dev/null || cannot_check "there is no prebuilt launcher for this machine"
 }
 
@@ -82,7 +84,8 @@ says_verification_failed() {
 # failure as "cannot check" is safe: what stands in then is a build of this checkout.
 verify_provenance() {
 	local output status bound=()
-	# macOS has no timeout(1): only `verify` runs gh there. Linux, where installs run, has it.
+	# macOS has no timeout(1), so `verify` runs gh unbounded there. An install never gets here
+	# without it: release_can_be_checked asks for it first.
 	command -v timeout >/dev/null 2>&1 && bound=(timeout 120)
 	output="$("${bound[@]}" gh attestation verify "$1" \
 		--hostname github.com \
@@ -153,9 +156,12 @@ install_pinned() {
 	return "$status"
 }
 
-# The build the mod reads when no release is installed. The target directory is named so that a
-# CARGO_TARGET_DIR of the user's cannot move it elsewhere. A build target of theirs still moves it
-# into a folder of the target's name, so the path the mod reads is checked after the build.
+# The build the mod reads when no release is installed. cargo runs from the crate's folder: it reads
+# .cargo/config.toml from its working directory upwards, so from the caller's folder it would take
+# the rustc-wrapper or the build target of whatever project that is. The target directory is named
+# so that a CARGO_TARGET_DIR of the user's cannot move it elsewhere. A build target of theirs still
+# moves it into a folder of the target's name, so an earlier build is removed first and the path the
+# mod reads is checked after this one.
 build_from_checkout() {
 	local root built
 	if ! command -v cargo >/dev/null 2>&1; then
@@ -164,8 +170,12 @@ build_from_checkout() {
 	fi
 	printf 'codemode-launcher-shim: %s; building the launcher with cargo\n' "$reason" >&2
 	root="$(cd "$script_dir/.." && pwd)" || return 1
-	cargo build --release --locked --manifest-path "$root/launcher/Cargo.toml" --target-dir "$root/launcher/target" </dev/null || return
 	built="$root/launcher/target/release/codemode-launcher"
+	if ! rm -f "$built"; then
+		printf 'codemode-launcher-shim: could not remove the earlier build at %s\n' "$built" >&2
+		return 1
+	fi
+	(cd "$root/launcher" && cargo build --release --locked --manifest-path "$root/launcher/Cargo.toml" --target-dir "$root/launcher/target" </dev/null) || return
 	[[ -f "$built" && -x "$built" ]] && return 0
 	printf 'codemode-launcher-shim: cargo left no launcher at %s; unset CARGO_BUILD_TARGET and build.target in your cargo config, then install again\n' "$built" >&2
 	return 1

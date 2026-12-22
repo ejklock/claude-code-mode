@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -19,6 +20,7 @@ import { arch, platform, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { runClaude } from '../../scripts/e2e.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const SHIM = join(ROOT, 'bin', 'codemode-launcher-shim')
@@ -81,6 +83,11 @@ for (const name of ['bash', 'sh', 'uname', 'mktemp', 'curl', 'awk', 'sha256sum',
   if (found.startsWith('/')) symlinkSync(found, join(tools, name))
 }
 
+/** The same commands but `timeout`, which macOS does not have and a Linux PATH may lack. */
+const toolsWithoutTimeout = join(scratch, 'tools-without-timeout')
+mkdirSync(toolsWithoutTimeout)
+for (const name of readdirSync(tools).filter(found => found !== 'timeout')) symlinkSync(join(tools, name), join(toolsWithoutTimeout, name))
+
 /** A stand-in launcher that reports `version`. */
 const fakeLauncher = (version: string): string => `#!/bin/sh\necho ${version}\n`
 
@@ -116,7 +123,7 @@ type Setup = {
 function setup(options: Options = {}): Setup {
   const dir = join(scratch, String(count++))
   const [data, home, release, tmp, fakes, log, plugin] = ['data', 'home', 'release', 'tmp', 'fakes', 'log', 'plugin'].map(name => join(dir, name)) as [string, string, string, string, string, string, string]
-  for (const folder of [data, home, release, tmp, fakes, log, join(plugin, 'bin')]) mkdirSync(folder, { recursive: true })
+  for (const folder of [data, home, release, tmp, fakes, log, join(plugin, 'bin'), join(plugin, 'launcher')]) mkdirSync(folder, { recursive: true })
   const shim = join(plugin, 'bin', 'codemode-launcher-shim')
   copyFileSync(SHIM, shim)
   const fake = (name: string, body: string): void => {
@@ -138,9 +145,10 @@ function setup(options: Options = {}): Setup {
   return { data, home, release, tmp, fakes, plugin, shim, installed: join(versionFolder, 'codemode-launcher'), lock: `${versionFolder}.lock`, calls, fake }
 }
 
-function run(s: Setup, args: string[], env: Record<string, string> = {}) {
+function run(s: Setup, args: string[], env: Record<string, string> = {}, cwd?: string) {
   const started = Date.now()
   const out = spawnSync('bash', [s.shim, ...args], {
+    cwd,
     encoding: 'utf8',
     timeout: 20_000,
     env: {
@@ -368,6 +376,102 @@ describe('codemode-launcher-shim install', SKIP, () => {
   })
 })
 
+describe('the build from the checkout', SKIP, () => {
+  const EARLIER = fakeLauncher('0.0.1')
+
+  /** Leaves the launcher of an earlier build where the mod reads it. */
+  const buildEarlier = (s: Setup): void => {
+    mkdirSync(dirname(localBuild(s)), { recursive: true })
+    writeFileSync(localBuild(s), EARLIER)
+    chmodSync(localBuild(s), 0o755)
+  }
+
+  it('runs cargo in the launcher folder, not where the shim was started, so no cargo config of the caller reaches it', () => {
+    const s = setup({ gh: 'absent' })
+    const project = join(s.home, 'project')
+    mkdirSync(join(project, '.cargo'), { recursive: true })
+    writeFileSync(join(project, '.cargo', 'config.toml'), '[build]\nrustc-wrapper = "wrapper.sh"\n')
+    const where = join(s.home, 'cargo-ran-in')
+    s.fake('cargo', `pwd -P >'${where}'\n${CARGO_BUILDS}`)
+    const out = run(s, ['install'], {}, project)
+    assert.equal(out.status, 0, out.stderr)
+    assert.equal(readFileSync(where, 'utf8').trimEnd(), realpathSync(join(s.plugin, 'launcher')))
+  })
+
+  it('leaves the binary cargo writes in place of an earlier one', () => {
+    const s = setup({ gh: 'absent', cargo: 0 })
+    buildEarlier(s)
+    const out = run(s, ['install'])
+    assert.equal(out.status, 0, out.stderr)
+    assert.equal(readFileSync(localBuild(s), 'utf8'), '#!/bin/sh\n')
+  })
+
+  it('never passes an earlier binary as built when cargo writes none', () => {
+    const s = setup({ gh: 'absent' })
+    buildEarlier(s)
+    s.fake('cargo', 'exit 0')
+    const out = run(s, ['install'])
+    assert.equal(out.status, 1, out.stderr)
+    assert.match(out.stderr, /cargo left no launcher/)
+    assert.equal(existsSync(localBuild(s)), false)
+  })
+
+  it('exits as a failed cargo build does and leaves no earlier binary behind', () => {
+    const s = setup({ gh: 'absent', cargo: 101 })
+    buildEarlier(s)
+    assert.equal(run(s, ['install']).status, 101)
+    assert.equal(existsSync(localBuild(s)), false)
+  })
+
+  it('exits 1, naming the path, and builds nothing when the earlier binary cannot be removed', () => {
+    const s = setup({ gh: 'absent', cargo: 0 })
+    buildEarlier(s)
+    s.fake('rm', 'exit 1')
+    const out = run(s, ['install'])
+    assert.equal(out.status, 1, out.stderr)
+    assert.equal(out.stderr.includes(`could not remove the earlier build at ${localBuild(s)}`), true, out.stderr)
+    assert.deepEqual(s.calls('cargo'), [])
+  })
+})
+
+describe('codemode-launcher-shim on a host with no timeout command', SKIP, () => {
+  const unbounded = (s: Setup) => ({ PATH: `${s.fakes}:${toolsWithoutTimeout}` })
+
+  it('install says the check cannot run, never calls gh and builds with cargo', () => {
+    const s = setup({ cargo: 0 })
+    const out = run(s, ['install'], unbounded(s))
+    assert.equal(out.status, 0, out.stderr)
+    assert.deepEqual(s.calls('gh'), [])
+    assert.match(out.stderr, /timeout is not on PATH/)
+    assert.equal(s.calls('cargo').length, 1)
+    assertNothingInstalled(s)
+  })
+
+  it('background takes no lock and downloads nothing', async () => {
+    const s = setup({ cargo: 0 })
+    s.fake('curl', 'exit 7')
+    const out = run(s, ['background'], unbounded(s))
+    assert.deepEqual([out.status, out.stdout, out.stderr], [0, '', ''])
+    await pause(300)
+    assert.equal(existsSync(s.lock), false)
+    assert.deepEqual([...s.calls('curl'), ...s.calls('gh'), ...s.calls('cargo')], [])
+  })
+})
+
+/** A fake `claude` on PATH reports the environment it was given; the real one spends model tokens. */
+describe('the end-to-end run', () => {
+  it('gives the claude process a data home under its scratch folder, so no session-start install writes outside it', () => {
+    const dir = join(scratch, `e2e-${count++}`)
+    const [fakes, folder] = [join(dir, 'fakes'), join(dir, 'folder')]
+    for (const made of [fakes, folder]) mkdirSync(made, { recursive: true })
+    writeFileSync(join(fakes, 'claude'), '#!/bin/sh\nprintf \'%s %s\' "$XDG_DATA_HOME" "$ENABLE_TOOL_SEARCH"\n')
+    chmodSync(join(fakes, 'claude'), 0o755)
+    const env = { PATH: fakes, ENABLE_TOOL_SEARCH: 'true', XDG_DATA_HOME: join(dir, 'elsewhere') }
+    const ran = runClaude({ settingsFile: join(folder, 'settings.json'), prompt: 'any', cwd: folder, env })
+    assert.equal(ran.stdout, `${join(folder, 'data')} true`)
+  })
+})
+
 describe('codemode-launcher-shim background', SKIP, () => {
   it('returns at once, silent, while the download is still running', async () => {
     const s = setup()
@@ -532,11 +636,8 @@ describe('the release of the launcher', () => {
     })
 
   it('verify-release-assets asks gh on a host that has no timeout command', () => {
-    const unbounded = join(scratch, 'tools-without-timeout')
-    mkdirSync(unbounded)
-    for (const name of readdirSync(tools).filter(found => found !== 'timeout')) symlinkSync(join(tools, name), join(unbounded, name))
     const s = setup()
-    const out = verify(releaseAssets(), s, unbounded)
+    const out = verify(releaseAssets(), s, toolsWithoutTimeout)
     assert.equal(out.status, 0, out.stderr)
     assert.equal(s.calls('gh').length, 2)
   })

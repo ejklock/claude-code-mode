@@ -64,7 +64,15 @@ type RunOptions = {
   env?: Record<string, string>
 }
 
-function runClaude({ settingsFile, prompt, cwd, mode, mcpConfig, env }: RunOptions): Run {
+/**
+ * Runs one headless `claude -p` session with this plugin. Its data home is `data` beside the
+ * settings file, in the run's scratch folder: the SessionStart hook installs the launcher for real,
+ * and must leave neither a binary nor a lock in the owner's.
+ *
+ * @param options - the settings file, the prompt, the session's folder and what one scenario adds
+ * @returns the events of the stream, the raw output and the exit status
+ */
+export function runClaude({ settingsFile, prompt, cwd, mode, mcpConfig, env }: RunOptions): Run {
   const run = spawnSync(
     'claude',
     [
@@ -79,7 +87,12 @@ function runClaude({ settingsFile, prompt, cwd, mode, mcpConfig, env }: RunOptio
       '--no-session-persistence',
       prompt,
     ],
-    { cwd, encoding: 'utf8', timeout: RUN_TIMEOUT_MS, env: { ...process.env, ...env } },
+    {
+      cwd,
+      encoding: 'utf8',
+      timeout: RUN_TIMEOUT_MS,
+      env: { ...process.env, ...env, XDG_DATA_HOME: join(dirname(settingsFile), 'data') },
+    },
   )
   const events = run.stdout
     .split('\n')

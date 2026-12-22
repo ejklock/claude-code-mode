@@ -2,7 +2,7 @@
 type: Issue
 title: The mods API declarations and the CI versions follow the Claude Code the plugin runs on
 description: The committed declarations were 63 builds behind the installed Claude Code and CI tested only the oldest build; both now follow 2.1.354, CI keeps 2.1.291 too, and a check holds them together.
-status: open
+status: closed
 timestamp: 2026-12-22T10:29:16Z
 ---
 

@@ -10,7 +10,6 @@
 * [0016 — The codemode tool declares the four MCP tool hints once the mods API takes them, and a check tells the day it does](0016-the-codemode-tool-declares-the-four-mcp-tool-hints-once-the-mods-api-takes-them-and-a-check-tells-the-day-it-does.md) - open
 * [0033 — The guideline steers inline Python and Node data scripts into JavaScript codemode, measured after 30 days](0033-the-guideline-steers-inline-python-and-node-data-scripts-into-javascript-codemode-measured-after-30-days.md) - open
 * [0038 — The codemode child refuses a node older than 22.19 with a clear line and a nodePath option picks the node](0038-the-codemode-child-refuses-a-node-older-than-22-19-with-a-clear-line-and-a-nodepath-option-picks-the-node.md) - open
-* [0047 — The mods API declarations and the CI versions follow the Claude Code the plugin runs on](0047-the-mods-api-declarations-and-the-ci-versions-follow-the-claude-code-the-plugin-runs-on.md) - open
 
 ## Closed
 
@@ -52,3 +51,4 @@
 * [0044 — One command releases the plugin, and main moves only after the release is published](0044-one-command-releases-the-plugin-and-main-moves-only-after-the-release-is-published.md) - closed
 * [0045 — The first script of a session starts without a hidden Bash call, and nested calls do not wait for the progress drawing](0045-the-first-script-of-a-session-starts-without-a-hidden-bash-call-and-nested-calls-do-not-wait-for-the-progress-drawing.md) - closed
 * [0046 — A launcher that disappears during a session is refused with the line that says how to install it](0046-a-launcher-that-disappears-during-a-session-is-refused-with-the-line-that-says-how-to-install-it.md) - closed
+* [0047 — The mods API declarations and the CI versions follow the Claude Code the plugin runs on](0047-the-mods-api-declarations-and-the-ci-versions-follow-the-claude-code-the-plugin-runs-on.md) - closed

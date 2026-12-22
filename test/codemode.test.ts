@@ -1009,6 +1009,346 @@ describe('a progress state that cannot be published', () => {
   })
 })
 
+describe('the progress is drawn without the calls waiting for it', () => {
+  const never = <T>(): Promise<T> => new Promise<T>(() => {})
+  /** Lets every promise already under way go as far as it can without a timer. */
+  const settle = async (): Promise<void> => {
+    for (let turn = 0; turn < 2_000; turn += 1) await Promise.resolve()
+  }
+  /** What the promise came to once everything under way has settled, or `hung`. */
+  const outcomeOf = <T>(work: Promise<T>): Promise<T | 'hung'> => Promise.race([work, settle().then(() => 'hung' as const)])
+
+  /** A gate that holds everyone who waits at it until it opens. */
+  function gate(): { wait: () => Promise<void>; open: () => void } {
+    let open = (): void => {}
+    const opened = new Promise<void>(resolve => (open = resolve))
+    return { wait: () => opened, open }
+  }
+
+  type Shared = { runs: CodemodeRun[]; tries: number; publishes: number; most: number; publish: BridgeHost['publish'] }
+
+  /** One state behind any number of runs: a write lands only on the version it read, else the change runs again. */
+  function sharedState(): Shared {
+    let version = 0
+    let inFlight = 0
+    const shared: Shared = {
+      runs: [],
+      tries: 0,
+      publishes: 0,
+      most: 0,
+      publish: async change => {
+        shared.publishes += 1
+        inFlight += 1
+        shared.most = Math.max(shared.most, inFlight)
+        for (;;) {
+          const read = version
+          const next = change(shared.runs)
+          shared.tries += 1
+          await Promise.resolve()
+          if (read !== version) continue
+          shared.runs = next
+          version += 1
+          inFlight -= 1
+          return
+        }
+      },
+    }
+    return shared
+  }
+
+  type Stage = Partial<Pick<BridgeHost, 'now' | 'sleep' | 'callTool'>> & {
+    publish: BridgeHost['publish']
+    calls: number
+    /** Each call waits for the answer of the one before it. */
+    inTurn?: boolean
+    /** The child's last line; absent, a success once every call was answered. A line given here does not wait for them. */
+    ending?: string
+  }
+
+  /** Starts one run whose script makes `calls` Reads; its grace never passes unless the stage says so. */
+  function start(stage: Stage, id = 'run-1', code = 'the script') {
+    const answered: number[] = []
+    let waiting: { count: number; release: () => void }[] = []
+    const answers = (count: number): Promise<void> =>
+      answered.length >= count ? Promise.resolve() : new Promise(release => waiting.push({ count, release }))
+    const host = {
+      pluginRoot: '/plugin',
+      nodeCommand: 'node',
+      spawn: async function* () {
+        yield { stream: 'stdout' as const, text: listening }
+        for (let n = 1; n <= stage.calls; n += 1) {
+          yield { stream: 'stdout' as const, text: call(n, 'Read', { file_path: `/file-${n}` }) }
+          if (stage.inTurn === true) await answers(n)
+        }
+        if (stage.ending === undefined) await answers(stage.calls)
+        yield { stream: 'stdout' as const, text: stage.ending ?? done('ok') }
+        return { code: 0, signal: null }
+      },
+      checkTool: async () => ({ decision: 'allow' as const }),
+      cwd: async () => '/work',
+      callTool: stage.callTool ?? (async () => ({ result: 'unused', text: 'ran' })),
+      listTools: async () => [],
+      post: async (_url: string, init: { body?: string }) => {
+        answered.push((answerOf(init.body) as { id: number }).id)
+        waiting.filter(({ count }) => answered.length >= count).forEach(({ release }) => release())
+        waiting = waiting.filter(({ count }) => answered.length < count)
+        return { status: 204, ok: true, headers: {}, text: '' }
+      },
+      publish: stage.publish,
+      now: stage.now ?? (async () => 1_000),
+      sleep: stage.sleep ?? (() => never<void>()),
+    } as unknown as BridgeHost
+    return { answered, outcome: new CodemodeBridge(host, 1_000).run(code, id) }
+  }
+
+  const UNANSWERED: [string, Partial<Stage>][] = [
+    ['a publish', { publish: () => never<void>() }],
+    ['a clock', { now: () => never<number>() }],
+  ]
+  for (const [name, unanswered] of UNANSWERED) {
+    test(`${name} that never answers holds no call, and the result only for the grace`, async () => {
+      const graces: number[] = []
+      const run = start({
+        publish: sharedState().publish,
+        ...unanswered,
+        calls: 2,
+        inTurn: true,
+        sleep: async ms => {
+          graces.push(ms)
+        },
+      })
+      expect(await outcomeOf(run.outcome)).toEqual({ ok: true, output: 'ok' })
+      expect(run.answered).toEqual([1, 2])
+      expect(graces).toEqual([CLOSING_GRACE_MS])
+    })
+  }
+
+  test('thirty parallel calls make one write at a time, and those that start during a write land together in the next', async () => {
+    const shared = sharedState()
+    const first = gate()
+    const tool = gate()
+    let begun = 0
+    const run = start({
+      calls: 30,
+      publish: async change => {
+        begun += 1
+        if (begun === 1) await first.wait()
+        await shared.publish(change)
+      },
+      callTool: (async () => {
+        await tool.wait()
+        return { result: 'unused', text: 'ran' }
+      }) as unknown as BridgeHost['callTool'],
+    })
+    await settle()
+    expect(begun).toBe(1)
+    first.open()
+    await settle()
+    expect(begun).toBe(2)
+    expect(shared.runs[0]?.calls.map(row => row.state)).toEqual(Array.from({ length: 30 }, () => 'running'))
+    tool.open()
+    expect(await outcomeOf(run.outcome)).toEqual({ ok: true, output: 'ok' })
+    expect(shared.most).toBe(1)
+    expect(shared.tries).toBe(shared.publishes)
+    expect(shared.runs[0]?.calls.map(row => row.state)).toEqual(Array.from({ length: 30 }, () => 'done'))
+    expect(shared.runs[0]?.endedAt).toBe(1_000)
+  })
+
+  test('the finished run holds every call in order with its own times, when the clock answers out of order', async () => {
+    const shared = sharedState()
+    let time = 0
+    const run = start({
+      publish: shared.publish,
+      calls: CALL_LIMIT + 3,
+      now: async () => {
+        time += 1
+        const mine = time
+        for (let turn = 0; turn < (mine % 3) * 7; turn += 1) await Promise.resolve()
+        return mine
+      },
+    })
+    expect(await outcomeOf(run.outcome)).toEqual({ ok: true, output: 'ok' })
+    const [drawn] = shared.runs
+    expect(drawn?.omitted).toBe(3)
+    expect(drawn?.calls.map(row => row.id)).toEqual(Array.from({ length: CALL_LIMIT }, (_, index) => index + 4))
+    expect(drawn?.calls.every(row => row.state === 'done' && (row.endedAt ?? 0) > row.startedAt)).toBe(true)
+    expect(drawn?.startedAt).toBe(1)
+    expect(drawn?.endedAt).toBe(time)
+  })
+
+  test('a call that settles after the result is still drawn', async () => {
+    const shared = sharedState()
+    const tool = gate()
+    const run = start({
+      publish: shared.publish,
+      calls: 1,
+      ending: failedDone('stop'),
+      sleep: async () => undefined,
+      callTool: (async () => {
+        await tool.wait()
+        return { result: 'unused', text: 'ran' }
+      }) as unknown as BridgeHost['callTool'],
+    })
+    expect(await outcomeOf(run.outcome)).toMatchObject({ ok: false })
+    await settle()
+    expect(shared.runs[0]).toMatchObject({ endedAt: 1_000, calls: [{ state: 'running' }] })
+    tool.open()
+    await settle()
+    expect(shared.runs[0]).toMatchObject({ endedAt: 1_000, calls: [{ state: 'done', endedAt: 1_000 }] })
+  })
+
+  test('a write that outlives the grace still leaves the whole run', async () => {
+    const shared = sharedState()
+    const slow = gate()
+    const run = start({
+      publish: async change => {
+        await slow.wait()
+        await shared.publish(change)
+      },
+      calls: 2,
+      sleep: async () => undefined,
+    })
+    expect(await outcomeOf(run.outcome)).toEqual({ ok: true, output: 'ok' })
+    expect(shared.runs).toEqual([])
+    slow.open()
+    await settle()
+    expect(shared.runs[0]).toMatchObject({ endedAt: 1_000, calls: [{ state: 'done' }, { state: 'done' }] })
+  })
+
+  for (const refused of [1, 2, 3]) {
+    test(`the publish number ${refused} being refused costs neither an answer nor a call of the drawing`, async () => {
+      const shared = sharedState()
+      let begun = 0
+      const run = start({
+        publish: async change => {
+          begun += 1
+          if (begun === refused) throw new Error('the state is busy')
+          await shared.publish(change)
+        },
+        calls: 2,
+        inTurn: true,
+      })
+      expect(await outcomeOf(run.outcome)).toEqual({ ok: true, output: 'ok' })
+      expect(run.answered).toEqual([1, 2])
+      expect(shared.runs[0]).toMatchObject({ endedAt: 1_000, calls: [{ id: 1, state: 'done' }, { id: 2, state: 'done' }] })
+    })
+  }
+
+  test('the wait for the last write is ended once that write has landed', async () => {
+    const waits: { ms: number; signal: AbortSignal | undefined }[] = []
+    const run = start({
+      publish: sharedState().publish,
+      calls: 1,
+      sleep: (ms, signal) => {
+        waits.push({ ms, signal })
+        return never<void>()
+      },
+    })
+    expect(await outcomeOf(run.outcome)).toEqual({ ok: true, output: 'ok' })
+    expect(waits.map(({ ms, signal }) => [ms, signal?.aborted])).toEqual([[CLOSING_GRACE_MS, true]])
+  })
+
+  const UNDRAWABLE: [string, string, Partial<Stage>][] = [
+    ['a script with more lines than a call takes arguments', '\n'.repeat(1_000_000), {}],
+    [
+      'a clock that throws at once',
+      'the script',
+      {
+        now: () => {
+          throw new Error('no clock')
+        },
+      },
+    ],
+  ]
+  for (const [name, code, broken] of UNDRAWABLE) {
+    test(`${name} is left undrawn and costs the script nothing`, async () => {
+      const shared = sharedState()
+      const run = start({ publish: shared.publish, calls: 2, inTurn: true, ...broken }, 'run-1', code)
+      expect(await outcomeOf(run.outcome)).toEqual({ ok: true, output: 'ok' })
+      expect(run.answered).toEqual([1, 2])
+      expect(shared.runs).toEqual([])
+    })
+  }
+
+  test('two runs whose first writes collide are both drawn whole', async () => {
+    const shared = sharedState()
+    const runs = ['run-a', 'run-b'].map(id => start({ publish: shared.publish, calls: 5 }, id))
+    for (const { outcome } of runs) expect(await outcomeOf(outcome)).toEqual({ ok: true, output: 'ok' })
+    expect(shared.tries).toBeGreaterThan(shared.publishes)
+    expect(shared.runs.map(run => run.id).sort()).toEqual(['run-a', 'run-b'])
+    for (const run of shared.runs) {
+      expect(run.endedAt).toBe(1_000)
+      expect(run.calls.map(row => row.state)).toEqual(Array.from({ length: 5 }, () => 'done'))
+    }
+  })
+
+  test('a run that newer runs pushed out is not drawn again when its call settles', async () => {
+    const shared = sharedState()
+    const tool = gate()
+    const old = start(
+      {
+        publish: shared.publish,
+        calls: 1,
+        callTool: (async () => {
+          await tool.wait()
+          return { result: 'unused', text: 'ran' }
+        }) as unknown as BridgeHost['callTool'],
+      },
+      'run-old',
+    )
+    await settle()
+    expect(shared.runs.map(run => run.id)).toEqual(['run-old'])
+    const newer = Array.from({ length: 20 }, (_, index) => `run-${index}`)
+    for (const id of newer) await outcomeOf(start({ publish: shared.publish, calls: 0 }, id).outcome)
+    tool.open()
+    expect(await outcomeOf(old.outcome)).toEqual({ ok: true, output: 'ok' })
+    expect(shared.runs.map(run => run.id)).toEqual(newer)
+  })
+
+  test('an event the clock refuses at once does not let the next one pass those still waiting for their time', async () => {
+    const shared = sharedState()
+    const slow = gate()
+    let asked = 0
+    const run = start({
+      publish: shared.publish,
+      calls: 2,
+      inTurn: true,
+      // The first call's end waits for its time, the second call's start is refused, and the run ends.
+      now: async () => {
+        asked += 1
+        const mine = asked
+        if (mine === 4) throw new Error('no clock')
+        if (mine === 3) await slow.wait()
+        return mine
+      },
+    })
+    await settle()
+    expect(shared.runs[0]).not.toHaveProperty('endedAt')
+    slow.open()
+    expect(await outcomeOf(run.outcome)).toEqual({ ok: true, output: 'ok' })
+    expect(shared.runs[0]).toMatchObject({ endedAt: 6, calls: [{ id: 1, state: 'done', endedAt: 3 }] })
+  })
+
+  test('a clock that refuses one event leaves only that event out', async () => {
+    const shared = sharedState()
+    let asked = 0
+    const run = start({
+      publish: shared.publish,
+      calls: 2,
+      inTurn: true,
+      // The run begins, the first call starts and settles, then the second call starts.
+      now: async () => {
+        asked += 1
+        if (asked === 4) throw new Error('no clock')
+        return asked
+      },
+    })
+    expect(await outcomeOf(run.outcome)).toEqual({ ok: true, output: 'ok' })
+    expect(shared.runs[0]).toMatchObject({ startedAt: 1, endedAt: 6, calls: [{ id: 1, state: 'done', startedAt: 2, endedAt: 3 }] })
+    expect(shared.runs[0]?.calls).toHaveLength(1)
+  })
+})
+
 const ENGINE_ORIGIN = { plugin: 'engine', tier: 'core' } as const
 const GUIDELINE_ID = 'codemode:guideline'
 
@@ -1582,7 +1922,8 @@ describe('a done nested call whose tool ran read-only', () => {
         runs = change(runs)
       },
       now: async () => 1_000,
-      sleep: async () => undefined,
+      // Only the grace of the last write is waited for here, and it must not pass before that write lands.
+      sleep: () => new Promise<void>(() => {}),
     }
     const outcome = await new CodemodeBridge(host as never, 1_000).run('the script', 'run-1')
     expect(outcome.ok).toBe(false)
@@ -2826,7 +3167,8 @@ describe('a nested git -C to the directory the session runs in', () => {
         seen.runs = change(seen.runs)
       },
       now: async () => 1_000,
-      sleep: async () => undefined,
+      // Only the grace of the last write is waited for here, and it must not pass before that write lands.
+      sleep: () => new Promise<void>(() => {}),
     }
     const outcome = await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
     seen.error = outcome.ok ? '' : outcome.error
@@ -3152,7 +3494,8 @@ describe('the temporary directory the bridge reads from the Bash tool', () => {
         seen.runs = change(seen.runs)
       },
       now: async () => 1_000,
-      sleep: async () => undefined,
+      // Only the grace of the last write is waited for here, and it must not pass before that write lands.
+      sleep: () => new Promise<void>(() => {}),
       tmpdir: () => seen.session,
       keepTmpdir: answer => {
         seen.session = answer

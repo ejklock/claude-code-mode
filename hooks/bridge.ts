@@ -210,8 +210,13 @@ function labelOf(input: Record<string, unknown>): string {
   return typeof target === 'string' ? firstLine(target, LABEL_CHARS) : ''
 }
 
-function mapRun(runs: CodemodeRun[], id: string, change: (run: CodemodeRun) => CodemodeRun): CodemodeRun[] {
-  return runs.map(run => (run.id === id ? change(run) : run))
+/**
+ * The runs with `run` in the place of its older self, or added after the others. One that was already drawn and is no
+ * longer among them was pushed out by newer runs, and stays out.
+ */
+function placeRun(runs: CodemodeRun[], run: CodemodeRun, wasDrawn: boolean): CodemodeRun[] {
+  if (runs.some(held => held.id === run.id)) return runs.map(held => (held.id === run.id ? run : held))
+  return wasDrawn ? runs : [...runs, run].slice(-RUN_LIMIT)
 }
 
 function withCall(run: CodemodeRun, call: CodemodeCall): CodemodeRun {
@@ -221,72 +226,100 @@ function withCall(run: CodemodeRun, call: CodemodeCall): CodemodeRun {
 }
 
 /**
- * Publishes one run's progress for the transcript to draw. Drawing is a side
- * view: a failed publish never reaches the script or the model.
+ * Publishes one run's progress for the transcript to draw. Drawing is a side view: no nested call waits for it, and a
+ * failed publish never reaches the script or the model.
+ *
+ * The run is kept here, whole, and this is its only writer. One write is under way at a time, and what changes
+ * meanwhile goes into the next one: `publish` is tried again when another write came first, so one write per event
+ * would make the parallel calls of a run compete, in tries that grow with the square of their number.
  */
 class RunTracker {
   private readonly host: BridgeHost
   private readonly runId: string
+  private run: CodemodeRun | undefined
+  /** The events so far, each applied after the one before it. */
+  private applied: Promise<void> = Promise.resolve()
+  private written: Promise<void> = Promise.resolve()
+  private isWriting = false
+  private isDirty = false
+  private wasDrawn = false
 
   constructor(host: BridgeHost, runId: string) {
     this.host = host
     this.runId = runId
   }
 
-  begin(code: string): Promise<void> {
-    return this.safely(async () => {
-      const scriptWidth = Math.max(...code.split('\n').map(line => line.length))
-      const run: CodemodeRun = {
-        id: this.runId,
-        startedAt: await this.host.now(),
-        scriptWidth,
-        calls: [],
-        omitted: 0,
-      }
-      await this.host.publish(runs => [...runs, run].slice(-RUN_LIMIT))
+  begin(code: string): void {
+    this.record(startedAt => ({
+      id: this.runId,
+      startedAt,
+      scriptWidth: Math.max(...code.split('\n').map(line => line.length)),
+      calls: [],
+      omitted: 0,
+    }))
+  }
+
+  startCall(call: CallMessage): void {
+    this.record((startedAt, run) => {
+      const entry: CodemodeCall = { id: call.id, tool: call.tool, label: labelOf(call.input), state: 'running', startedAt }
+      return run && withCall(run, entry)
     })
   }
 
-  startCall(call: CallMessage): Promise<void> {
-    return this.safely(async () => {
-      const entry: CodemodeCall = {
-        id: call.id,
-        tool: call.tool,
-        label: labelOf(call.input),
-        state: 'running',
-        startedAt: await this.host.now(),
-      }
-      await this.host.publish(runs => mapRun(runs, this.runId, run => withCall(run, entry)))
-    })
-  }
-
-  settleCall(id: number, settled: Settled): Promise<void> {
-    return this.safely(async () => {
-      const endedAt = await this.host.now()
+  settleCall(id: number, settled: Settled): void {
+    this.record((endedAt, run) => {
       const reason = settled.reason === undefined ? undefined : firstLine(settled.reason, REASON_CHARS)
       const patch = { state: settled.state, endedAt, ...(reason === undefined ? {} : { reason }) }
-      await this.host.publish(runs =>
-        mapRun(runs, this.runId, run => ({
-          ...run,
-          calls: run.calls.map(call => (call.id === id ? { ...call, ...patch } : call)),
-        })),
-      )
+      return run && { ...run, calls: run.calls.map(call => (call.id === id ? { ...call, ...patch } : call)) }
     })
   }
 
-  finish(): Promise<void> {
-    return this.safely(async () => {
-      const endedAt = await this.host.now()
-      await this.host.publish(runs => mapRun(runs, this.runId, run => ({ ...run, endedAt })))
-    })
+  /**
+   * Ends the run and waits for its last write, so the result is first drawn with the whole run, but never longer than
+   * the grace. Past it, and for a call that settles later, the writes go on without anyone waiting.
+   */
+  async finish(): Promise<void> {
+    this.record((endedAt, run) => run && { ...run, endedAt })
+    const waiting = new AbortController()
+    const grace = this.host.sleep(CLOSING_GRACE_MS, waiting.signal).catch(() => undefined)
+    await Promise.race([this.applied.then(() => this.written), grace])
+    waiting.abort()
   }
 
-  private async safely(work: () => Promise<void>): Promise<void> {
-    try {
-      await work()
-    } catch {
-      // The drawing is optional; the script's answers do not depend on it.
+  /**
+   * Applies one event to the run, in the order the events came, at the time the clock gives now. An event that fails,
+   * as when the clock refuses it, and one of a run that never began are left out.
+   *
+   * @param {(at: number, run: CodemodeRun | undefined) => CodemodeRun | undefined} change - The run after the event.
+   */
+  private record(change: (at: number, run: CodemodeRun | undefined) => CodemodeRun | undefined): void {
+    const time = (async () => this.host.now())()
+    // Heard here too, as the time is awaited only once the earlier events are applied.
+    time.catch(() => undefined)
+    const applied = this.applied.then(async () => {
+      const run = change(await time, this.run)
+      if (run === undefined) return
+      this.run = run
+      this.isDirty = true
+      if (!this.isWriting) this.written = this.write()
+    })
+    this.applied = applied.catch(() => undefined)
+  }
+
+  /** Writes the run until nothing changed since the last write began. A refused write is made up for by the next. */
+  private async write(): Promise<void> {
+    this.isWriting = true
+    while (this.isDirty && this.run !== undefined) {
+      this.isDirty = false
+      const { run, wasDrawn } = this
+      try {
+        await this.host.publish(runs => placeRun(runs, run, wasDrawn))
+        this.wasDrawn = true
+      } catch {
+        // The drawing is optional; the script's answers do not depend on it.
+      }
     }
+    this.isWriting = false
   }
 }
 
@@ -596,7 +629,7 @@ export class CodemodeBridge {
   async run(code: string, runId: string): Promise<CodemodeOutcome> {
     const mcpTools = await this.connectedMcpTools()
     const tracker = new RunTracker(this.host, runId)
-    await tracker.begin(code)
+    tracker.begin(code)
     const tmpdir = await this.sessionTmpdir(code, tracker)
     const state = newRunState(tracker, new Set(mcpTools.map(tool => tool.name)))
     const { token } = state
@@ -684,9 +717,9 @@ export class CodemodeBridge {
     if (verdict.decision !== 'allow') return undefined
     // The child's own calls start at 1, so this call never shares an id with one of the script's.
     const read: CallMessage = { type: 'call', id: 0, tool: 'Bash', input: { command: TMPDIR_COMMAND } }
-    await tracker.startCall(read)
+    tracker.startCall(read)
     const settled = await this.callTmpdirRead(read)
-    await tracker.settleCall(read.id, settled)
+    tracker.settleCall(read.id, settled)
     if (settled.state === 'denied' || settled.unknown === true) return undefined
     const value = settled.answer.ok ? tmpdirFrom(settled.answer.text) : undefined
     return value === undefined ? { kind: 'none' } : { kind: 'known', value }
@@ -903,10 +936,10 @@ export class CodemodeBridge {
       return
     }
     state.ledger.begin(call)
-    await state.tracker.startCall(call)
+    state.tracker.startCall(call)
     const settled = await this.execute(call, state)
     state.ledger.settle(call.id, settled)
-    await state.tracker.settleCall(call.id, settled)
+    state.tracker.settleCall(call.id, settled)
     try {
       const body: CallAnswer = { ...settled.answer, token: state.token }
       await this.host.post(`http://bridge${ANSWER_PATH}`, { method: 'POST', body: JSON.stringify(body), socketPath: checked.path })

@@ -27,7 +27,7 @@ timestamp: 2026-12-22T09:07:41Z
 
 ### Outcome
 
-Fixed on 2026-12-22, not released yet.
+Fixed on 2026-12-22 and released in 0.16.2 the same day.
 
 - A1: plugin tests 632 of 632, five of which failed before the change. In a throwaway headless session (Claude Code 2.1.354) whose launcher was deleted after the first script, the second script answered `codemode refused the script: the confinement launcher is not installed […] Install it with` and the command, and so did the third.
 - A2: a launcher that is there and fails with `ENOENT` or `EACCES` still shows that error, and the next run starts it again; proved by tests.

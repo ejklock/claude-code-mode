@@ -597,7 +597,7 @@ export class CodemodeBridge {
     const mcpTools = await this.connectedMcpTools()
     const tracker = new RunTracker(this.host, runId)
     await tracker.begin(code)
-    const tmpdir = await this.sessionTmpdir(tracker)
+    const tmpdir = await this.sessionTmpdir(code, tracker)
     const state = newRunState(tracker, new Set(mcpTools.map(tool => tool.name)))
     const { token } = state
     const request: RunRequest = { code, timeoutMs: this.timeoutMs, token, mcpTools, ...(tmpdir === undefined ? {} : { tmpdir }) }
@@ -655,15 +655,20 @@ export class CodemodeBridge {
    * made again; a verdict that is not `allow`, a refusal by a hook or a failure to ask or call leaves the session
    * unasked. Nothing here fails the run.
    *
+   * A session not asked yet stays so for a script whose text does not hold `TMPDIR`: as the session's first Bash call
+   * the read waits for the user's shell profile and the sandbox, which is seconds, and few scripts use the value.
+   *
+   * @param {string} code - The script, searched as text: a name it builds or escapes is not seen.
    * @param {RunTracker} tracker - Draws the read in the run's progress when it is made.
    * @returns {Promise<string | undefined>} The kept or newly learned directory, or `undefined`.
    */
-  private async sessionTmpdir(tracker: RunTracker): Promise<string | undefined> {
+  private async sessionTmpdir(code: string, tracker: RunTracker): Promise<string | undefined> {
     const { tmpdir, keepTmpdir } = this.host
     if (tmpdir === undefined || keepTmpdir === undefined) return undefined
     try {
       const state = tmpdir()
       if (state.kind !== 'unasked') return state.kind === 'known' ? state.value : undefined
+      if (!code.includes('TMPDIR')) return undefined
       const answer = await this.readTmpdir(tracker)
       if (answer === undefined) return undefined
       keepTmpdir(answer)

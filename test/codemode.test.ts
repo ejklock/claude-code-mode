@@ -3100,6 +3100,8 @@ describe('the temporary directory the bridge reads from the Bash tool', () => {
     printenv?: () => ToolResult
     ask?: BridgeHost['ask']
     session?: TmpdirState
+    /** The script; absent, one that reads `TMPDIR`. */
+    code?: string
   }
   const printed = (text: string) => (): ToolResult => ({ result: 'unused', text }) as ToolResult
 
@@ -3156,10 +3158,46 @@ describe('the temporary directory the bridge reads from the Bash tool', () => {
         seen.session = answer
       },
     }
-    const outcome = await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
+    const outcome = await new CodemodeBridge(host, 1_000).run(setup.code ?? 'text(TMPDIR)', 'run-1')
     seen.error = outcome.ok ? '' : outcome.error
     return seen
   }
+
+  const WITHOUT_THE_NAME: [string, string][] = [
+    ['calls a tool', "text(await tools.Read({ file_path: '/work/a' }))"],
+    ['is empty', ''],
+    ['holds the name in another case', 'text(tmpdir)'],
+  ]
+  for (const [title, code] of WITHOUT_THE_NAME) {
+    test(`a script that ${title} makes no verdict, no call and no row, and leaves the session unasked`, async () => {
+      const seen = await run({ code })
+      expect(seen.checked).toEqual([])
+      expect(seen.ran).toEqual([])
+      expect(seen.runs[0]?.calls).toEqual([])
+      expect(seen.requests).toHaveLength(1)
+      expect('tmpdir' in (seen.requests[0] ?? {})).toBe(false)
+      expect(seen.session).toEqual({ kind: 'unasked' })
+    })
+  }
+
+  const WITH_THE_NAME: [string, string][] = [
+    ['interpolates it', 'const file = `${TMPDIR}/a`'],
+    ['reads it from globalThis', "text(globalThis['TMPDIR'])"],
+    ['names it only in a shell command', "await tools.Bash({ command: 'ls $TMPDIR' })"],
+  ]
+  for (const [title, code] of WITH_THE_NAME) {
+    test(`a script that ${title} carries the value`, async () => {
+      const seen = await run({ code })
+      expect(seen.ran).toEqual([{ tool: 'Bash', command: COMMAND }])
+      expect(seen.requests[0]?.tmpdir).toBe('/tmp/claude-1000')
+    })
+  }
+
+  test('a value the session already keeps is sent to a script without the name too', async () => {
+    const seen = await run({ code: 'text(1)', session: { kind: 'known', value: '/tmp/kept' } })
+    expect(seen.checked).toEqual([])
+    expect(seen.requests[0]?.tmpdir).toBe('/tmp/kept')
+  })
 
   const NO_VALUE = { checked: 1, ran: 1 }
 
@@ -3296,6 +3334,8 @@ describe('the temporary directory a session learns once', () => {
   const sentValue = (stand: StandIn, index: number): unknown => JSON.parse(stand.spawned[index]?.input ?? '{}').tmpdir
   const askedPrintenv = (stand: StandIn): number => stand.bashInputs.filter(input => input.command === 'printenv TMPDIR').length
 
+  const callWithTmpdir = ($: Engine) => $.tool.call({ tool: CODEMODE, code: 'text(TMPDIR)' })
+
   function standInSession(on: On): void {
     on('tool.register', (_$, e) => ({ value: { tool: `mcp__codemode__${e.name}` } }))
     on('session.start', (_$, e) => ({ cwd: e.cwd }))
@@ -3305,13 +3345,26 @@ describe('the temporary directory a session learns once', () => {
     standInSession(on)
     const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/claude-1000\n' })
     await startSession($)
-    await callCodemode($)
+    await callWithTmpdir($)
     const checksAfterFirst = stand.checks.length
     expect(checksAfterFirst).toBeGreaterThan(0)
-    await callCodemode($)
+    await callWithTmpdir($)
     expect(askedPrintenv(stand)).toBe(1)
     expect(stand.checks).toHaveLength(checksAfterFirst)
     expect(sentValue(stand, 0)).toBe('/tmp/claude-1000')
+    expect(sentValue(stand, 1)).toBe('/tmp/claude-1000')
+  })
+
+  test('a call whose script does not name it reads nothing, and the first that does learns it', async ($, on) => {
+    standInSession(on)
+    const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/claude-1000\n' })
+    await startSession($)
+    await callCodemode($)
+    expect(stand.checks).toEqual([])
+    expect(askedPrintenv(stand)).toBe(0)
+    expect(sentValue(stand, 0)).toBeUndefined()
+    await callWithTmpdir($)
+    expect(askedPrintenv(stand)).toBe(1)
     expect(sentValue(stand, 1)).toBe('/tmp/claude-1000')
   })
 
@@ -3325,9 +3378,9 @@ describe('the temporary directory a session learns once', () => {
       verdict: (_tool, input) => (printenvTmpdir('', input) && !isAllowed ? { decision: 'deny' } : { decision: 'allow' }),
     })
     await startSession($)
-    await callCodemode($)
+    await callWithTmpdir($)
     isAllowed = true
-    await callCodemode($)
+    await callWithTmpdir($)
     expect(sentValue(stand, 0)).toBeUndefined()
     expect(sentValue(stand, 1)).toBe('/tmp/claude-1000')
     expect(askedPrintenv(stand)).toBe(1)
@@ -3344,9 +3397,9 @@ describe('the temporary directory a session learns once', () => {
       printenv: () => (isBroken ? { result: 'unused', isError: true, text: '' } : { result: 'unused', text: '/tmp/second\n' }),
     })
     await startSession($)
-    await $.tool.call({ tool: CODEMODE, code: 'first', tool_use_id: 'run-a' })
+    await $.tool.call({ tool: CODEMODE, code: 'text(TMPDIR)', tool_use_id: 'run-a' })
     const checksAfterFirst = stand.checks.length
-    await $.tool.call({ tool: CODEMODE, code: 'second', tool_use_id: 'run-b' })
+    await $.tool.call({ tool: CODEMODE, code: 'text(TMPDIR)', tool_use_id: 'run-b' })
     expect(askedPrintenv(stand)).toBe(1)
     expect(stand.checks).toHaveLength(checksAfterFirst)
     expect(sentValue(stand, 0)).toBeUndefined()
@@ -3357,7 +3410,7 @@ describe('the temporary directory a session learns once', () => {
     expect(runs[1]?.calls).toEqual([])
     isBroken = false
     await startSession($)
-    await callCodemode($)
+    await callWithTmpdir($)
     expect(askedPrintenv(stand)).toBe(2)
     expect(sentValue(stand, 2)).toBe('/tmp/second')
   })
@@ -3366,9 +3419,9 @@ describe('the temporary directory a session learns once', () => {
     standInSession(on)
     const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '' })
     await startSession($)
-    await callCodemode($)
+    await callWithTmpdir($)
     const checksAfterFirst = stand.checks.length
-    await callCodemode($)
+    await callWithTmpdir($)
     expect(askedPrintenv(stand)).toBe(1)
     expect(stand.checks).toHaveLength(checksAfterFirst)
     expect(sentValue(stand, 1)).toBeUndefined()
@@ -3401,9 +3454,9 @@ describe('the temporary directory a session learns once', () => {
       standInSession(on)
       const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/x\n', ...extra })
       await startSession($)
-      await callCodemode($)
+      await callWithTmpdir($)
       const checksAfterFirst = stand.checks.length
-      await callCodemode($)
+      await callWithTmpdir($)
       expect(stand.checks.length).toBeGreaterThan(checksAfterFirst)
     })
   }
@@ -3413,10 +3466,10 @@ describe('the temporary directory a session learns once', () => {
     let directory = '/tmp/first'
     const stand = standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => `${directory}\n` })
     await startSession($)
-    await callCodemode($)
+    await callWithTmpdir($)
     directory = '/tmp/second'
     await startSession($)
-    await callCodemode($)
+    await callWithTmpdir($)
     expect(askedPrintenv(stand)).toBe(2)
     expect(sentValue(stand, 0)).toBe('/tmp/first')
     expect(sentValue(stand, 1)).toBe('/tmp/second')
@@ -3428,8 +3481,8 @@ describe('the temporary directory a session learns once', () => {
     mock.clock(on, { now: 1_000 })
     standIn(on, { pieces: [listening, done('ok')], readsTmpdir: true, bashText: () => '/tmp/claude-1000\n' })
     await startSession($)
-    await $.tool.call({ tool: CODEMODE, code: 'first', tool_use_id: 'run-a' })
-    await $.tool.call({ tool: CODEMODE, code: 'second', tool_use_id: 'run-b' })
+    await $.tool.call({ tool: CODEMODE, code: 'text(TMPDIR)', tool_use_id: 'run-a' })
+    await $.tool.call({ tool: CODEMODE, code: 'text(TMPDIR)', tool_use_id: 'run-b' })
     const runs = stored() as CodemodeRun[]
     expect(runs.map(run => run.id)).toEqual(['run-a', 'run-b'])
     expect(runs[0]?.calls).toHaveLength(1)
@@ -3446,7 +3499,7 @@ describe('the temporary directory a session learns once', () => {
       bashText: command => (command === 'printenv TMPDIR' ? '/tmp/claude-1000\n' : command.replace(/^echo /, '')),
     })
     await startSession($)
-    const reply = await callCodemode($)
+    const reply = await callWithTmpdir($)
     expect(reply.deny).toBe(`boom\n\n${SECTION}\n${echoLine(1, 'one')}`)
   })
 })

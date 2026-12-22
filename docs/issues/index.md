@@ -11,6 +11,7 @@
 * [0033 — The guideline steers inline Python and Node data scripts into JavaScript codemode, measured after 30 days](0033-the-guideline-steers-inline-python-and-node-data-scripts-into-javascript-codemode-measured-after-30-days.md) - open
 * [0038 — The codemode child refuses a node older than 22.19 with a clear line and a nodePath option picks the node](0038-the-codemode-child-refuses-a-node-older-than-22-19-with-a-clear-line-and-a-nodepath-option-picks-the-node.md) - open
 * [0044 — One command releases the plugin, and main moves only after the release is published](0044-one-command-releases-the-plugin-and-main-moves-only-after-the-release-is-published.md) - open
+* [0045 — The first script of a session starts without a hidden Bash call, and nested calls do not wait for the progress drawing](0045-the-first-script-of-a-session-starts-without-a-hidden-bash-call-and-nested-calls-do-not-wait-for-the-progress-drawing.md) - open
 
 ## Closed
 

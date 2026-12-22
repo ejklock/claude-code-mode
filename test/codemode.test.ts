@@ -4439,15 +4439,18 @@ describe('the platform and the launcher are probed once per session', () => {
     expect(second.outcome).toEqual({ ok: true, output: 'ok' })
   })
 
-  test('a cached launcher that was deleted makes the spawn fail and the run is refused, not run unconfined', async () => {
+  test('a cached launcher that was deleted refuses the run with the line that says how to install it, not run unconfined', async () => {
     const cache = new LauncherCache()
     await (await confinedSession({ executable: [LOCAL_LAUNCHER], cache })).run()
     const gone = await confinedSession({ executable: [], spawnFails: 'ENOENT', cache })
     const refused = await gone.run()
     expect(refused.outcome.ok).toBe(false)
-    expect(errorOf(refused.outcome as { ok: boolean; error?: string })).toContain('ENOENT')
+    const error = errorOf(refused.outcome as { ok: boolean; error?: string })
+    expect(error).toContain('the confinement launcher is not installed')
+    expect(error).toContain(`bash ${PLUGIN_ROOT}/bin/codemode-launcher-shim install`)
+    expect(error).not.toContain('ENOENT')
     expect(refused.spawned.map(request => request.argv[0])).toEqual([LOCAL_LAUNCHER])
-    expect(refused.probed).toEqual([])
+    expect(refused.probed).toEqual([PINNED_LAUNCHER, LOCAL_LAUNCHER])
   })
 
   for (const [name, plan] of [
@@ -4902,7 +4905,19 @@ describe('the socket check against the resolved TMPDIR', () => {
 
 describe('a confined child that cannot start', () => {
   for (const code of ['ENOENT', 'EACCES'] as const) {
-    test(`a spawn failing with ${code} refuses the run with that error, and the next run looks the launcher up again`, async () => {
+    test(`a launcher that is there and fails with ${code} refuses the run with that error, and is started again by the next run`, async () => {
+      const plan: ConfinedPlan = { executable: [LOCAL_LAUNCHER], spawnFails: code }
+      const session = await confinedSession(plan)
+      const failed = await session.run()
+      expect(errorOf(failed.outcome as { ok: boolean; error?: string })).toContain(code)
+      expect(failed.spawned).toHaveLength(1)
+      delete plan.spawnFails
+      const next = await session.run()
+      expect(next.outcome).toEqual({ ok: true, output: 'ok' })
+      expect(next.unames).toBe(1)
+    })
+
+    test(`a launcher that is gone and fails with ${code} is refused as not installed, and the next run looks it up again`, async () => {
       const executable = [LOCAL_LAUNCHER]
       const plan: ConfinedPlan = { executable }
       const session = await confinedSession(plan)
@@ -4910,7 +4925,7 @@ describe('a confined child that cannot start', () => {
       plan.spawnFails = code
       executable.length = 0
       const failed = await session.run()
-      expect(errorOf(failed.outcome as { ok: boolean; error?: string })).toContain(code)
+      expect(errorOf(failed.outcome as { ok: boolean; error?: string })).toContain('the confinement launcher is not installed')
       const probedBefore = failed.probed.length
       const spawnedBefore = failed.spawned.length
       const next = await session.run()
@@ -4920,6 +4935,50 @@ describe('a confined child that cannot start', () => {
       expect(next.unames).toBe(1)
     })
   }
+
+  test('a launcher that is gone while an install is under way says to retry', async () => {
+    const executable = [LOCAL_LAUNCHER]
+    const plan: ConfinedPlan = { executable, directories: [INSTALL_LOCK] }
+    const session = await confinedSession(plan)
+    await session.run()
+    plan.spawnFails = 'ENOENT'
+    executable.length = 0
+    expect(errorOf((await session.run()).outcome as { ok: boolean; error?: string })).toContain('is being installed. Retry in a moment')
+  })
+
+  test('a second lookup that is refused or does not answer leaves the error of the start', async () => {
+    const lookUps: [string, () => Promise<never>][] = [
+      ['rejects', async () => Promise.reject(new Error('the host is gone'))],
+      ['does not answer', () => new Promise<never>(() => {})],
+    ]
+    for (const [name, second] of lookUps) {
+      let asked = 0
+      const host = {
+        pluginRoot: PLUGIN_ROOT,
+        nodeCommand: 'node',
+        spawn: (async function* () {
+          throw new Error('spawn ENOENT')
+        }) as unknown as BridgeHost['spawn'],
+        launcher: {
+          lookUp: async () => (++asked === 1 ? { kind: 'found' as const, path: LOCAL_LAUNCHER } : second()),
+          forget: () => undefined,
+          temporaryDirectory: async () => ({ written: '/tmp', real: '/tmp' }),
+          realPath: async (path: string) => path,
+        },
+        checkTool: async () => ({ decision: 'allow' as const }),
+        callTool: async () => ({ result: 'unused' }),
+        cwd: async () => '/work',
+        listTools: async () => [],
+        post: async () => ({ status: 204, ok: true, headers: {}, text: '' }),
+        publish: async () => undefined,
+        now: async () => 1_000,
+        // The first lookup answers before its bound; the bound of the second passes at once.
+        sleep: async () => (asked < 2 ? new Promise<void>(() => {}) : undefined),
+      } as unknown as BridgeHost
+      const outcome = await new CodemodeBridge(host, 1_000).run('the script', 'run-1')
+      expect([name, asked, errorOf(outcome as { ok: boolean; error?: string })]).toEqual([name, 2, expect.stringContaining('spawn ENOENT')])
+    }
+  })
 
   test('a launcher that starts and refuses with exit 125 stays kept', async () => {
     const session = await confinedSession({ executable: [LOCAL_LAUNCHER], pieces: [], exit: 125, stderr: REFUSED_ON_KERNEL })

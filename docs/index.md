@@ -17,3 +17,4 @@ Living-docs bundle for **`claude-code-mode`**: a Claude Code mod that brings Pi'
 | [adr/](adr/index.md) | The decisions expensive to reverse and the alternatives they rejected |
 | [issues/](issues/index.md) | The work, with its cheap-to-reverse choices inline |
 | [research/](research/index.md) | External evidence with sourced claims, feeding the ADRs |
+* [Architecture](architecture/)

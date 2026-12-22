@@ -26,9 +26,10 @@ function gate(): { opened: Promise<void>; open: () => void } {
   return { opened, open }
 }
 
-/** Stands in for the child process and its answer socket; the kit runs neither. */
+/** Stands in for the child process and its answer socket, on a host that `uname -s` names Darwin; the kit runs neither. */
 function child(on: On, pieces: Piece[]): void {
   let posts = 0
+  on('process.run', () => ({ value: { exitCode: 0, stdout: 'Darwin\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   const waiters: { count: number; release: () => void }[] = []
   on('http.fetch', () => {
     posts += 1

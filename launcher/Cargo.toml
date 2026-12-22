@@ -1,0 +1,24 @@
+[package]
+name = "codemode-launcher"
+version = "0.15.0"
+edition = "2024"
+license = "MIT"
+description = "Runs a command confined by Landlock and seccomp, and refuses to run it when a confinement step cannot be applied."
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+seccompiler = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

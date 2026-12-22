@@ -15,6 +15,9 @@ esac
 
 MARKETPLACE="$ROOT"
 export MARKETPLACE
+# The binaries the shims install go here, so a run never reads or writes the user's own.
+XDG_DATA_HOME="$WORK/data"
+export XDG_DATA_HOME
 SH="$(command -v sh)"
 FAILED=0
 
@@ -48,6 +51,18 @@ if "$SH" "$ROOT/install.sh" >"$WORK/a.out" 2>&1 &&
 else
   cat "$WORK/a.out"
   report "fresh install" bad
+fi
+
+# Needs a published release that carries the launcher: a build with cargo does not count.
+if [ "$(uname -s)" = Linux ]; then
+  version="$(sed -n 's/^CODEMODE_LAUNCHER_VERSION="\(.*\)"$/\1/p' "$ROOT/bin/codemode-launcher-shim")"
+  launcher="$XDG_DATA_HOME/codemode-launcher/$version/codemode-launcher"
+  if [ -x "$launcher" ] && [ "$("$launcher" --version)" = "$version" ]; then
+    report "the pinned launcher is installed and reports its version" ok
+  else
+    cat "$WORK/a.out"
+    report "the pinned launcher is installed and reports its version" bad
+  fi
 fi
 
 if "$SH" "$ROOT/install.sh" >"$WORK/b.out" 2>&1; then

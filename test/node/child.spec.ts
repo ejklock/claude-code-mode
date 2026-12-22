@@ -1,25 +1,31 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
 import { request } from 'node:http'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { describe, it } from 'node:test'
+import { after, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { CodemodeSandbox } from '@earendil-works/pi-codemode'
 
 import { CodemodeBridge } from '../../hooks/bridge.ts'
+import { LauncherCache, confinedArgv, isExecutableFile, saveOutputFile } from '../../hooks/launcher.ts'
+import { childPattern } from '../../scripts/e2e.ts'
+import { OUTPUT_BUDGET } from '../../shared/budget.ts'
 import type { BridgeHost, CodemodeOutcome } from '../../hooks/bridge.ts'
 import { ANSWER_PATH, EXPOSED_TOOLS, parseChildMessage, parseRunRequest, scriptWithTmpdir } from '../../shared/protocol.ts'
-import type { CallAnswer, ChildMessage, McpTool, RunRequest } from '../../shared/protocol.ts'
+import type { CallResult, ChildMessage, McpTool, RunRequest } from '../../shared/protocol.ts'
 
 const CHILD = join(dirname(fileURLToPath(import.meta.url)), '../../child/main.ts')
 const LAUNCHER = join(dirname(fileURLToPath(import.meta.url)), '../../child/launch.mjs')
 
 type CallMessage = Extract<ChildMessage, { type: 'call' }>
 type DoneMessage = Extract<ChildMessage, { type: 'done' }>
-type Answerer = (call: CallMessage) => Omit<CallAnswer, 'id'>
+type Answerer = (call: CallMessage) => Omit<CallResult, 'id'>
 
 type Outcome = {
   done: DoneMessage
@@ -29,20 +35,29 @@ type Outcome = {
   exitCode: number | null
 }
 
-function post(socketPath: string, answer: CallAnswer): Promise<void> {
+const newToken = (): string => randomBytes(16).toString('hex')
+
+/** The token every run this file drives by hand carries, as the bridge makes one per run. */
+const RUN_TOKEN = newToken()
+
+/** Posts a body to the child's socket and resolves to the status the child answered with. */
+function postBody(socketPath: string, body: object): Promise<number> {
   return new Promise((resolve, reject) => {
     const req = request({ socketPath, path: ANSWER_PATH, method: 'POST' }, res => {
       res.resume()
-      res.on('end', resolve)
+      res.on('end', () => resolve(res.statusCode ?? 0))
     })
     req.on('error', reject)
-    req.end(JSON.stringify(answer))
+    req.end(JSON.stringify(body))
   })
 }
 
+/** Posts the answer to a call of a run that was given `RUN_TOKEN`. */
+const post = (socketPath: string, answer: CallResult): Promise<number> => postBody(socketPath, { ...answer, token: RUN_TOKEN })
+
 type RunState = {
   calls: CallMessage[]
-  answers: Promise<void>[]
+  answers: Promise<unknown>[]
   postedIds: number[]
   socketPath: string
   done: DoneMessage | undefined
@@ -55,11 +70,23 @@ function takeMessage(state: RunState, message: ChildMessage, answerer: Answerer,
   if (message.type !== 'call') return
   state.calls.push(message)
   if (holdCalls === 0) {
-    state.answers.push(post(state.socketPath, { id: message.id, ...answerer(message) } as CallAnswer))
+    state.answers.push(post(state.socketPath, { id: message.id, ...answerer(message) } as CallResult))
     state.postedIds.push(message.id)
   } else if (state.calls.length === holdCalls) {
     state.answers.push(postNewestFirst(state.socketPath, state.calls, answerer, state.postedIds))
   }
+}
+
+/** This process's environment with each named variable set, or removed when its value is `undefined`. */
+function environmentWith(changes: Record<string, string | undefined>): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...process.env, ...changes }
+  for (const [name, value] of Object.entries(changes)) if (value === undefined) delete merged[name]
+  return merged
+}
+
+/** A folder of its own under the system's, removed by the caller's cleanup. */
+function scratchDirectory(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix))
 }
 
 /** With `holdCalls` set, the answers wait for that many calls, then go out newest first. */
@@ -69,10 +96,11 @@ async function runChild(
   holdCalls = 0,
   entry = CHILD,
   tmpdir?: string,
+  environment: Record<string, string | undefined> = {},
 ): Promise<Outcome> {
-  const child = spawn('node', [entry], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const child = spawn('node', [entry], { stdio: ['pipe', 'pipe', 'inherit'], env: environmentWith(environment) })
   const exited = new Promise<number | null>(resolve => child.on('close', resolve))
-  const run: RunRequest = { code, timeoutMs: 20_000, ...(tmpdir === undefined ? {} : { tmpdir }) }
+  const run: RunRequest = { code, timeoutMs: 20_000, token: RUN_TOKEN, ...(tmpdir === undefined ? {} : { tmpdir }) }
   child.stdin.end(JSON.stringify(run))
 
   const state: RunState = { calls: [], answers: [], postedIds: [], socketPath: '', done: undefined }
@@ -94,7 +122,7 @@ async function postNewestFirst(
   postedIds: number[],
 ): Promise<void> {
   for (const call of [...calls].reverse()) {
-    await post(socketPath, { id: call.id, ...answerer(call) } as CallAnswer)
+    await post(socketPath, { id: call.id, ...answerer(call) } as CallResult)
     postedIds.push(call.id)
   }
 }
@@ -216,9 +244,9 @@ const echoToolName: Answerer = call => ({ ok: true, text: `${call.tool}-answered
 async function runWithMcpTools(code: string, mcpTools: McpTool[], answerer: Answerer = echoToolName): Promise<Outcome> {
   const child = spawn('node', [CHILD], { stdio: ['pipe', 'pipe', 'inherit'] })
   const exited = new Promise<number | null>(resolve => child.on('close', resolve))
-  child.stdin.end(JSON.stringify({ code, timeoutMs: 20_000, mcpTools }))
+  child.stdin.end(JSON.stringify({ code, timeoutMs: 20_000, token: RUN_TOKEN, mcpTools }))
   const calls: CallMessage[] = []
-  const answers: Promise<void>[] = []
+  const answers: Promise<unknown>[] = []
   let socketPath = ''
   let done: DoneMessage | undefined
   for await (const line of createInterface({ input: child.stdout })) {
@@ -227,7 +255,7 @@ async function runWithMcpTools(code: string, mcpTools: McpTool[], answerer: Answ
     if (message?.type === 'done') done = message
     if (message?.type === 'call') {
       calls.push(message)
-      answers.push(post(socketPath, { id: message.id, ...answerer(message) } as CallAnswer))
+      answers.push(post(socketPath, { id: message.id, ...answerer(message) } as CallResult))
     }
   }
   await Promise.all(answers)
@@ -315,14 +343,19 @@ describe("the codemode child declares the run request's MCP tools", () => {
 })
 
 describe('the run request parser reads MCP tools defensively', () => {
-  const request = (mcpTools: unknown): string => JSON.stringify({ code: 'x', timeoutMs: 5, mcpTools })
+  const request = (mcpTools: unknown): string => JSON.stringify({ code: 'x', timeoutMs: 5, token: RUN_TOKEN, mcpTools })
 
   it('Proves C1: a well-formed list is kept as is', () => {
-    assert.deepEqual(parseRunRequest(request(FAKE_TOOLS)), { code: 'x', timeoutMs: 5, mcpTools: FAKE_TOOLS })
+    assert.deepEqual(parseRunRequest(request(FAKE_TOOLS)), { code: 'x', timeoutMs: 5, token: RUN_TOKEN, mcpTools: FAKE_TOOLS })
   })
 
   it('Proves C1: a request without the list has no MCP tools', () => {
-    assert.deepEqual(parseRunRequest(JSON.stringify({ code: 'x', timeoutMs: 5 })), { code: 'x', timeoutMs: 5, mcpTools: [] })
+    assert.deepEqual(parseRunRequest(JSON.stringify({ code: 'x', timeoutMs: 5, token: RUN_TOKEN })), {
+      code: 'x',
+      timeoutMs: 5,
+      token: RUN_TOKEN,
+      mcpTools: [],
+    })
   })
 
   const malformed: [string, unknown][] = [
@@ -349,36 +382,70 @@ describe('the run request parser reads MCP tools defensively', () => {
   })
 })
 
-describe('the codemode child keeps its output within the budget', () => {
-  const marked = /whole output is in (\S+output\.txt)/
+describe('the run request parser reads the run token strictly', () => {
+  const request = (token: unknown): string => JSON.stringify({ code: 'x', timeoutMs: 5, token })
+  const malformed: [string, unknown][] = [
+    ['31 hex characters', 'a'.repeat(31)],
+    ['33 hex characters', 'a'.repeat(33)],
+    ['uppercase hex', 'A'.repeat(32)],
+    ['a character that is not hex', `${'a'.repeat(31)}g`],
+    ['32 characters and a newline', `${'a'.repeat(32)}\n`],
+    ['an empty string', ''],
+    ['a number', 5],
+    ['a null', null],
+    ['no token at all', undefined],
+  ]
 
-  /** Reads the file a marker names, then removes its folder so the run leaves nothing behind. */
-  function spilledText(output: string): string {
-    const path = marked.exec(output)?.[1]
-    assert.ok(path, `no marker in the output: ${output.slice(0, 200)}`)
-    const text = readFileSync(path, 'utf8')
-    rmSync(dirname(path), { recursive: true })
-    return text
+  it('keeps 32 lowercase hex characters as they are', () => {
+    const token = '0123456789abcdef0123456789abcdef'
+    assert.deepEqual(parseRunRequest(request(token)), { code: 'x', timeoutMs: 5, token, mcpTools: [] })
+  })
+
+  it('rejects every other value', () => {
+    const accepted = malformed.filter(([, token]) => parseRunRequest(request(token)) !== undefined)
+    assert.deepEqual(accepted.map(([title]) => title), [])
+  })
+
+  it('the child ends a request without a usable token with ok false and announces no socket', async () => {
+    const child = spawn('node', [CHILD], { stdio: ['pipe', 'pipe', 'inherit'] })
+    child.stdin.end(request('A'.repeat(32)))
+    const lines: string[] = []
+    for await (const line of createInterface({ input: child.stdout })) lines.push(line)
+    assert.deepEqual(
+      lines.map(line => parseChildMessage(line)),
+      [{ type: 'done', ok: false, error: 'the run request on standard input is malformed', output: '' }],
+    )
+  })
+})
+
+describe('the codemode child sends the whole output', () => {
+  const scratchRoots: string[] = []
+  after(() => {
+    for (const root of scratchRoots) rmSync(root, { recursive: true, force: true })
+  })
+
+  /** Runs the child with its temporary directory set to an empty folder of its own, so a stray file shows. */
+  async function runWithCleanTmpdir(code: string): Promise<{ outcome: Outcome; leftBehind: string[] }> {
+    const root = scratchDirectory('codemode-child-spec-')
+    scratchRoots.push(root)
+    const outcome = await runChild(code, answerByTool, 0, CHILD, undefined, { TMPDIR: root })
+    return { outcome, leftBehind: readdirSync(root) }
   }
 
-  it('Proves C3: an ok run printing 30,000 characters is cut and the whole output is in the named file', async () => {
-    const outcome = await runChild(`text('x'.repeat(30000))`, answerByTool)
+  it('an ok run printing 30,000 characters sends all of them and writes no file', async () => {
+    const { outcome, leftBehind } = await runWithCleanTmpdir(`text('x'.repeat(30000))`)
     assert.equal(outcome.done.ok, true)
-    assert.ok(outcome.done.output.length < 21_000)
-    assert.equal(spilledText(outcome.done.output), 'x'.repeat(30_000))
+    assert.equal(outcome.done.output, 'x'.repeat(30_000))
+    assert.deepEqual(leftBehind, [])
   })
 
-  it('Proves C3: a failed run printing 30,000 characters is cut the same way', async () => {
-    const outcome = await runChild(`text('y'.repeat(30000)); throw new Error('after the output')`, answerByTool)
+  it('a failed run printing 30,000 characters sends all of them and writes no file', async () => {
+    const { outcome, leftBehind } = await runWithCleanTmpdir(
+      `text('y'.repeat(30000)); throw new Error('after the output')`,
+    )
     assert.equal(outcome.done.ok, false)
-    assert.ok(outcome.done.output.length < 21_000)
-    assert.equal(spilledText(outcome.done.output), 'y'.repeat(30_000))
-  })
-
-  it('Proves C3: a run printing 100 characters returns them unchanged and names no file', async () => {
-    const outcome = await runChild(`text('z'.repeat(100))`, answerByTool)
-    assert.equal(outcome.done.output, 'z'.repeat(100))
-    assert.doesNotMatch(outcome.done.output, marked)
+    assert.equal(outcome.done.output, 'y'.repeat(30_000))
+    assert.deepEqual(leftBehind, [])
   })
 })
 
@@ -404,31 +471,51 @@ const makeHost = (overrides: Partial<BridgeHost>): BridgeHost => ({
   ...overrides,
 })
 
+/** A spawn that starts the requested argv as a real process, with `environment` set over this process's. */
+function realSpawn(environment: Record<string, string | undefined> = {}): BridgeHost['spawn'] {
+  return spawnRequest => {
+    const child = spawn(spawnRequest.argv[0] ?? 'node', spawnRequest.argv.slice(1), {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: environmentWith(environment),
+    })
+    child.stdin.end(spawnRequest.input ?? '')
+    const exited = new Promise<number | null>(resolve => child.on('close', resolve))
+    const stderr: string[] = []
+    child.stderr.on('data', chunk => stderr.push(String(chunk)))
+    return (async function* () {
+      try {
+        for await (const text of child.stdout) yield { stream: 'stdout' as const, text: String(text) }
+        if (stderr.length > 0) yield { stream: 'stderr' as const, text: stderr.join('') }
+        return { code: await exited, signal: null }
+      } finally {
+        // The engine ends a child whose stream the bridge stops reading.
+        child.kill()
+      }
+    })() as ReturnType<BridgeHost['spawn']>
+  }
+}
+
+/** Posts an answer to the child's socket, as the engine's `$.http.fetch` does. */
+const realPost: BridgeHost['post'] = (url, init) =>
+  new Promise((resolve, reject) => {
+    const req = request({ socketPath: init.socketPath, path: new URL(url).pathname, method: 'POST' }, res => {
+      res.resume()
+      const status = res.statusCode ?? 0
+      res.on('end', () => resolve({ status, ok: status < 300, headers: {}, text: '' }))
+    })
+    req.on('error', reject)
+    req.end(init.body)
+  })
+
 /** Runs the bridge over the real child; nested calls answer after `answerDelayMs`, by which time a failed script has taken the child down. */
 async function runBridge(code: string, answerDelayMs: number): Promise<CodemodeOutcome> {
   const host = makeHost({
-    spawn: spawnRequest => {
-      const child = spawn(spawnRequest.argv[0] ?? 'node', spawnRequest.argv.slice(1), { stdio: ['pipe', 'pipe', 'pipe'] })
-      child.stdin.end(spawnRequest.input ?? '')
-      const exited = new Promise<number | null>(resolve => child.on('close', resolve))
-      return (async function* () {
-        for await (const text of child.stdout) yield { stream: 'stdout' as const, text: String(text) }
-        return { code: await exited, signal: null }
-      })() as ReturnType<BridgeHost['spawn']>
-    },
+    spawn: realSpawn(),
     callTool: async () => {
       await new Promise(resolve => setTimeout(resolve, answerDelayMs))
       return { result: 'unused', text: 'FILE-BODY' } as Awaited<ReturnType<BridgeHost['callTool']>>
     },
-    post: (url, init) =>
-      new Promise((resolve, reject) => {
-        const req = request({ socketPath: init.socketPath, path: new URL(url).pathname, method: 'POST' }, res => {
-          res.resume()
-          res.on('end', () => resolve({ status: 204, ok: true, headers: {}, text: '' }))
-        })
-        req.on('error', reject)
-        req.end(init.body)
-      }),
+    post: realPost,
   })
   return new CodemodeBridge(host, 20_000).run(code, 'run-1')
 }
@@ -514,7 +601,7 @@ async function runWithDeadline(code: string, timeoutMs: number, limitMs: number)
   const started = Date.now()
   const child = spawn('node', [CHILD], { stdio: ['pipe', 'pipe', 'inherit'] })
   const exited = new Promise<number | null>(resolve => child.on('close', resolve))
-  child.stdin.end(JSON.stringify({ code, timeoutMs }))
+  child.stdin.end(JSON.stringify({ code, timeoutMs, token: RUN_TOKEN }))
   const calls: CallMessage[] = []
   let socketPath = ''
   let done: DoneMessage | undefined
@@ -625,6 +712,444 @@ describe('the codemode child started through its launcher on a supported Node.js
       [['Read', { file_path: '/a' }]],
     )
     assertCleanExit(outcome)
+  })
+})
+
+describe('the codemode child listens in the run directory', () => {
+  const roots: string[] = []
+  after(() => {
+    for (const root of roots) rmSync(root, { recursive: true, force: true })
+  })
+  const fresh = (prefix: string): string => {
+    const directory = scratchDirectory(prefix)
+    roots.push(directory)
+    return directory
+  }
+  const codemodeEntries = (directory: string): string[] => readdirSync(directory).filter(name => name.startsWith('codemode-'))
+  const errorOfDone = (outcome: Outcome): string => (outcome.done.ok ? '' : outcome.done.error)
+
+  it('with CODEMODE_RUN_DIR set the socket is bridge.sock in it and nothing is created outside it', async () => {
+    const temporary = fresh('child-tmp-')
+    const runDirectory = fresh('child-run-')
+    const outcome = await runChild(`text('listening-ok')`, answerByTool, 0, CHILD, undefined, {
+      TMPDIR: temporary,
+      CODEMODE_RUN_DIR: runDirectory,
+    })
+    assert.equal(outcome.done.ok, true)
+    assert.equal(outcome.socketPath, join(runDirectory, 'bridge.sock'))
+    assert.deepEqual(readdirSync(temporary), [])
+  })
+
+  it('closing the socket leaves the run directory itself in place and empty', async () => {
+    const runDirectory = fresh('child-run-')
+    const outcome = await runChild(`text('closed-ok')`, answerByTool, 0, CHILD, undefined, { CODEMODE_RUN_DIR: runDirectory })
+    assert.equal(outcome.done.ok, true)
+    assert.equal(statSync(runDirectory).isDirectory(), true)
+    assert.deepEqual(readdirSync(runDirectory), [])
+  })
+
+  it('with CODEMODE_RUN_DIR unset it makes its own folder under the temporary directory and removes it', async () => {
+    const temporary = fresh('child-tmp-')
+    const outcome = await runChild(`text('own-folder-ok')`, answerByTool, 0, CHILD, undefined, {
+      TMPDIR: temporary,
+      CODEMODE_RUN_DIR: undefined,
+    })
+    assert.equal(outcome.done.ok, true)
+    assert.ok(outcome.socketPath.startsWith(join(temporary, 'codemode-')), outcome.socketPath)
+    assert.deepEqual(readdirSync(temporary), [])
+  })
+
+  const unusable = (temporary: string): [string, string][] => {
+    const file = join(temporary, 'a-file')
+    writeFileSync(file, '')
+    return [
+      ['empty', ''],
+      ['relative', 'relative/run-dir'],
+      ['missing', join(temporary, 'not-there')],
+      ['a file', file],
+    ]
+  }
+
+  for (const kind of ['empty', 'relative', 'missing', 'a file']) {
+    it(`a CODEMODE_RUN_DIR that is ${kind} ends the run with an error naming it and makes no folder of its own`, async () => {
+      const temporary = fresh('child-tmp-')
+      const value = unusable(temporary).find(([name]) => name === kind)?.[1] ?? ''
+      const outcome = await runChild(`text('never runs')`, answerByTool, 0, CHILD, undefined, {
+        TMPDIR: temporary,
+        CODEMODE_RUN_DIR: value,
+      })
+      assert.equal(outcome.done.ok, false)
+      assert.match(errorOfDone(outcome), /CODEMODE_RUN_DIR/)
+      assert.equal(outcome.socketPath, '')
+      assert.deepEqual(codemodeEntries(temporary), [])
+    })
+  }
+})
+
+const LAUNCHER_BINARY = join(PLUGIN_ROOT, 'launcher/target/release/codemode-launcher')
+
+/** Why the launcher tests cannot run here, or `undefined` when they must: CI never skips them. */
+function confinementSkipReason(): string | undefined {
+  if (process.platform !== 'linux') return `the platform is ${process.platform} and only Linux is confined`
+  if (process.env.CI !== undefined) return undefined
+  const probe = spawnSync(LAUNCHER_BINARY, ['--', 'true'], { encoding: 'utf8' })
+  return probe.status === 125 && /landlock/i.test(probe.stderr) ? `Landlock is absent: ${probe.stderr.trim()}` : undefined
+}
+
+describe('the codemode child started through the real launcher', { skip: confinementSkipReason() }, () => {
+  const roots: string[] = []
+  after(() => {
+    for (const root of roots) rmSync(root, { recursive: true, force: true })
+  })
+  const fresh = (prefix: string): string => {
+    const directory = scratchDirectory(prefix)
+    roots.push(directory)
+    return directory
+  }
+  const runDirectories = (temporary: string): string[] => readdirSync(temporary).filter(name => name.startsWith('codemode-run-'))
+
+  /** The run directories under `temporary` once the launcher's helper has removed them, waiting at most two seconds. */
+  const runDirectoriesOnceCleaned = async (temporary: string): Promise<string[]> => {
+    const deadline = Date.now() + 2000
+    while (runDirectories(temporary).length > 0 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+    return runDirectories(temporary)
+  }
+
+  it('answers one nested call under seccomp and no_new_privs, reachable from a process outside, and removes its run directory when it ends', async () => {
+    const temporary = fresh('launcher-tmp-')
+    const [command = '', ...args] = confinedArgv(LAUNCHER_BINARY, PLUGIN_ROOT, 'node')
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'], env: environmentWith({ TMPDIR: temporary }) })
+    const exited = new Promise<number | null>(resolve => child.on('close', resolve))
+    child.stdin.end(JSON.stringify({ code: `text(await tools.Read({ file_path: '/a' }))`, timeoutMs: 20_000, token: RUN_TOKEN }))
+    let socketPath = ''
+    let status = ''
+    let closing: DoneMessage | undefined
+    let whileRunning: string[] = []
+    for await (const line of createInterface({ input: child.stdout })) {
+      const message = parseChildMessage(line)
+      assert.ok(message, `child wrote a line outside the protocol: ${line}`)
+      if (message.type === 'listening') socketPath = message.socketPath
+      if (message.type === 'call') {
+        status = readFileSync(`/proc/${child.pid}/status`, 'utf8')
+        whileRunning = readdirSync(dirname(socketPath))
+        await post(socketPath, { id: message.id, ok: true, text: 'FILE-BODY' })
+      }
+      if (message.type === 'done') closing = message
+    }
+    assert.equal(await exited, 0)
+    assert.match(status, /^Seccomp:\t2$/m)
+    assert.match(status, /^NoNewPrivs:\t1$/m)
+    assert.equal(closing?.ok, true)
+    assert.equal(closing?.output, 'FILE-BODY')
+    assert.equal(dirname(dirname(socketPath)), temporary)
+    assert.match(dirname(socketPath), /codemode-run-/)
+    assert.equal(socketPath.endsWith('/bridge.sock'), true)
+    assert.deepEqual(whileRunning, ['bridge.sock'])
+    assert.deepEqual(await runDirectoriesOnceCleaned(temporary), [])
+  })
+
+  /** The launcher host of a real run: the built launcher, and the checks the engine's `$.fs.stat` gives. */
+  const realLauncherHost = (temporary: string): NonNullable<BridgeHost['launcher']> => {
+    const cache = new LauncherCache()
+    const realPath = async (path: string): Promise<string | undefined> => {
+      try {
+        return realpathSync(path)
+      } catch {
+        return undefined
+      }
+    }
+    return {
+      lookUp: async () => ({ kind: 'found', path: LAUNCHER_BINARY }),
+      forget: () => cache.forgetLauncher(),
+      temporaryDirectory: () => cache.temporaryDirectory({ read: async () => temporary, realPath }),
+      realPath,
+    }
+  }
+
+  /** Runs the bridge over the real launcher and child, saving an over-long output in `temporary` as the host does. */
+  function runBridgeConfined(code: string, temporary: string): Promise<CodemodeOutcome> {
+    const host = makeHost({
+      spawn: realSpawn({ TMPDIR: temporary }),
+      post: realPost,
+      launcher: realLauncherHost(temporary),
+      saveOutput: whole =>
+        saveOutputFile(whole, temporary, {
+          run: async argv => {
+            const made = spawnSync(argv[0] ?? '', argv.slice(1), { encoding: 'utf8' })
+            return { exitCode: made.status ?? 1, stdout: made.stdout, stderr: made.stderr }
+          },
+          write: async (path, text) => writeFileSync(path, text, 'utf8'),
+        }),
+    })
+    return new CodemodeBridge(host, 20_000).run(code, 'run-1')
+  }
+
+  /** A spawn that runs the real launcher and child, and hands each line the child printed to `before` ahead of the bridge. */
+  const spawnWatching = (temporary: string, before: (line: string) => void): BridgeHost['spawn'] => {
+    const inner = realSpawn({ TMPDIR: temporary })
+    return request => {
+      const stream = inner(request)
+      return (async function* () {
+        try {
+          for (;;) {
+            const next = await stream.next()
+            if (next.done) return next.value
+            if (next.value.stream === 'stdout') for (const line of next.value.text.split('\n')) if (line !== '') before(line)
+            yield next.value
+          }
+        } finally {
+          await stream.return({ code: null, signal: null })
+        }
+      })() as ReturnType<BridgeHost['spawn']>
+    }
+  }
+
+  /** A confined child driven by hand, held on its first nested call. */
+  type HeldRun = {
+    pid: number | undefined
+    socketPath: string
+    token: string
+    callId: number
+    /** The run's closing line, once it has one. */
+    closing: Promise<DoneMessage | undefined>
+  }
+
+  async function holdRun(temporary: string, pluginRoot = PLUGIN_ROOT): Promise<HeldRun> {
+    const token = newToken()
+    const [command = '', ...args] = confinedArgv(LAUNCHER_BINARY, pluginRoot, 'node')
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'inherit'], env: environmentWith({ TMPDIR: temporary }) })
+    child.stdin.end(JSON.stringify({ code: `text(await tools.Read({ file_path: '/a' }))`, timeoutMs: 20_000, token }))
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+    const nextMessage = async (): Promise<ChildMessage | undefined> => {
+      const line = await lines.next()
+      return line.done === true ? undefined : parseChildMessage(line.value)
+    }
+    const listening = await nextMessage()
+    const call = await nextMessage()
+    assert.ok(listening?.type === 'listening' && call?.type === 'call', 'the confined child did not reach its nested call')
+    const closing = nextMessage().then(message => (message?.type === 'done' ? message : undefined))
+    return { pid: child.pid, socketPath: listening.socketPath, token, callId: call.id, closing }
+  }
+
+  /** Answers the held call with the run's own token; resolves to the status, or 0 when the run no longer listens. */
+  const release = (run: HeldRun, text: string): Promise<number> =>
+    postBody(run.socketPath, { id: run.callId, ok: true, text, token: run.token }).catch(() => 0)
+
+  /** What a confined process reads in `/proc/self/net/unix`, where every Unix socket of the machine is listed by path. */
+  const socketsSeenConfined = (temporary: string): string => {
+    const script = `process.stdout.write(require('node:fs').readFileSync('/proc/self/net/unix', 'utf8'))`
+    return spawnSync(LAUNCHER_BINARY, ['--', 'node', '-e', script], { encoding: 'utf8', env: environmentWith({ TMPDIR: temporary }) }).stdout
+  }
+
+  it('an answer carrying the token of another run, or none, gets 403 and the waiting call stays waiting', async () => {
+    const temporary = fresh('launcher-tmp-')
+    const waiting = await holdRun(temporary)
+    const other = await holdRun(temporary)
+    const answer = { id: waiting.callId, ok: true, text: 'FORGED' }
+    assert.ok(socketsSeenConfined(temporary).includes(waiting.socketPath), 'a confined child does not see the path')
+    const forged = await postBody(waiting.socketPath, { ...answer, token: other.token })
+    const bare = await postBody(waiting.socketPath, answer).catch(() => 0)
+    const real = await release(waiting, 'REAL')
+    const closing = await waiting.closing
+    await release(other, 'OTHER')
+    assert.equal(closing?.output, 'REAL')
+    assert.deepEqual([forged, bare, real], [403, 403, 204])
+    assert.equal((await other.closing)?.output, 'OTHER')
+  })
+
+  // What a child that escaped the script sandbox can do: find another run's socket by name, announce it as its own and
+  // ask for a tool, so the unconfined bridge posts the answer there.
+  const ANNOUNCES_ANOTHER_SOCKET = `
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+const own = process.env.CODEMODE_RUN_DIR
+const prefix = join(dirname(own), 'codemode-run-')
+const other = readFileSync('/proc/self/net/unix', 'utf8')
+  .split('\\n')
+  .map(row => row.split(' ').at(-1))
+  .find(path => path.startsWith(prefix) && !path.startsWith(own + '/'))
+for (const message of [
+  { type: 'listening', socketPath: other },
+  { type: 'call', id: 1, tool: 'Read', input: { file_path: '/a' } },
+  { type: 'done', ok: true, output: 'announced ' + other },
+]) process.stdout.write(JSON.stringify(message) + '\\n')
+`
+
+  it('the bridge of a child that announces the socket of another run sends answers that the other run refuses', async () => {
+    const temporary = fresh('launcher-tmp-')
+    const waiting = await holdRun(temporary)
+    const pluginRoot = fresh('launcher-escaped-')
+    mkdirSync(join(pluginRoot, 'child'))
+    writeFileSync(join(pluginRoot, 'child/launch.mjs'), ANNOUNCES_ANOTHER_SOCKET)
+    const statuses: number[] = []
+    const host = makeHost({
+      pluginRoot,
+      spawn: realSpawn({ TMPDIR: temporary }),
+      callTool: async () => ({ result: 'unused', text: 'FORGED' }) as Awaited<ReturnType<BridgeHost['callTool']>>,
+      post: async (url, init) => {
+        const response = await realPost(url, init)
+        statuses.push(response.status)
+        return response
+      },
+      launcher: realLauncherHost(temporary),
+    })
+    const escaped = await new CodemodeBridge(host, 20_000).run('unused', 'run-escaped')
+    await release(waiting, 'REAL')
+    const closing = await waiting.closing
+    assert.deepEqual(escaped, { ok: true, output: `announced ${waiting.socketPath}` })
+    assert.equal(closing?.output, 'REAL')
+    assert.deepEqual(statuses, [403])
+  })
+
+  it('a run under a TMPDIR that is a symbolic link is served and succeeds', async () => {
+    const temporary = join(fresh('launcher-link-'), 'tmp')
+    symlinkSync(fresh('launcher-tmp-'), temporary)
+    const outcome = await runBridgeConfined(`text(await tools.Read({ file_path: '/a' }))`, temporary)
+    assert.deepEqual(outcome, { ok: true, output: 'FILE-BODY' })
+    assert.deepEqual(await runDirectoriesOnceCleaned(temporary), [])
+  })
+
+  it('a short TMPDIR link to a long real directory refuses the run before the nested call writes its file', async () => {
+    const long = join(fresh('launcher-long-'), 'x'.repeat(100))
+    mkdirSync(long)
+    const temporary = join(fresh('launcher-link-'), 'tmp')
+    symlinkSync(long, temporary)
+    // The child listens on the path as written, which must fit a Unix socket path for the run to reach its call.
+    assert.ok(Buffer.byteLength(`${temporary}/codemode-run-XXXXXX/bridge.sock`) <= 107)
+    const target = join(fresh('launcher-target-'), 'written.txt')
+    const host = makeHost({
+      spawn: realSpawn({ TMPDIR: temporary }),
+      post: realPost,
+      launcher: realLauncherHost(temporary),
+      callTool: async () => {
+        writeFileSync(target, 'written')
+        return { result: 'unused', text: 'done' } as Awaited<ReturnType<BridgeHost['callTool']>>
+      },
+    })
+    const script = `text(await tools.Write({ file_path: ${JSON.stringify(target)}, content: 'written' }))`
+    const outcome = await new CodemodeBridge(host, 20_000).run(script, 'run-1')
+    assert.equal(existsSync(target), false)
+    assert.match(failureOf(outcome), /refused.*TMPDIR.*over the 107/)
+    assert.deepEqual(await runDirectoriesOnceCleaned(temporary), [])
+  })
+
+  it('the pattern the end-to-end run searches with finds the confined node process and not the launcher helper', async () => {
+    const temporary = fresh('launcher-tmp-')
+    // A plugin root of its own, so no child another test started matches.
+    const pluginRoot = join(fresh('launcher-root-'), 'plugin')
+    symlinkSync(PLUGIN_ROOT, pluginRoot)
+    const run = await holdRun(temporary, pluginRoot)
+    const found = spawnSync('pgrep', ['-f', childPattern(pluginRoot)], { encoding: 'utf8' }).stdout.trim().split('\n')
+    await release(run, 'DONE')
+    await run.closing
+    assert.deepEqual(found, [String(run.pid)])
+  })
+
+  it('a symlink made inside the run directory by the confined command fails', async () => {
+    const temporary = fresh('launcher-tmp-')
+    const script = `try { require('node:fs').symlinkSync('/etc/hostname', process.env.CODEMODE_RUN_DIR + '/bridge.sock'); console.log('made') } catch (error) { console.log(error.code) }`
+    const run = spawnSync(LAUNCHER_BINARY, ['--', 'node', '-e', script], { encoding: 'utf8', env: environmentWith({ TMPDIR: temporary }) })
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(run.stdout.trim(), 'EACCES')
+  })
+
+  it('the bridge refuses a socket path replaced by a symlink from outside, and posts nothing to what it points at', async () => {
+    const temporary = fresh('launcher-tmp-')
+    const target = join(fresh('launcher-target-'), 'host.sock')
+    const reached: string[] = []
+    const server = createServer(connection => {
+      reached.push('connected')
+      connection.end()
+    })
+    await new Promise<void>(resolve => server.listen(target, resolve))
+    const planted: string[] = []
+    const posted: string[] = []
+    const host = makeHost({
+      spawn: spawnWatching(temporary, line => {
+        const message = parseChildMessage(line)
+        if (message?.type !== 'listening') return
+        unlinkSync(message.socketPath)
+        symlinkSync(target, message.socketPath)
+        planted.push(message.socketPath)
+      }),
+      post: async (url, init) => {
+        posted.push(String(init.socketPath))
+        return realPost(url, init)
+      },
+      launcher: realLauncherHost(temporary),
+    })
+    try {
+      const outcome = await new CodemodeBridge(host, 20_000).run(`text(await tools.Read({ file_path: '/a' }))`, 'run-1')
+      assert.equal(outcome.ok, false)
+      assert.match(outcome.ok ? '' : outcome.error, /refused/)
+      assert.ok(planted.length === 1 && (outcome.ok ? '' : outcome.error).includes(planted[0] ?? '?'))
+    } finally {
+      await new Promise(resolve => server.close(resolve))
+    }
+    assert.deepEqual(posted, [])
+    assert.deepEqual(reached, [])
+    assert.deepEqual(await runDirectoriesOnceCleaned(temporary), [])
+  })
+
+  it('an output one character past the budget comes back cut, and its file holds the whole output after the run ended', async () => {
+    const temporary = fresh('launcher-tmp-')
+    const outcome = await runBridgeConfined(`text('x'.repeat(${OUTPUT_BUDGET + 1}))`, temporary)
+    assert.equal(outcome.ok, true)
+    const output = outcome.ok ? outcome.output : ''
+    const path = /whole output is in (\S+output\.txt)/.exec(output)?.[1]
+    assert.ok(path, `no marker in the output: ${output.slice(0, 200)}`)
+    assert.equal(readFileSync(path, 'utf8'), 'x'.repeat(OUTPUT_BUDGET + 1))
+    assert.deepEqual(await runDirectoriesOnceCleaned(temporary), [])
+  })
+
+  it('an output of exactly the budget comes back whole with no marker and no file', async () => {
+    const temporary = fresh('launcher-tmp-')
+    const outcome = await runBridgeConfined(`text('y'.repeat(${OUTPUT_BUDGET}))`, temporary)
+    assert.deepEqual(outcome, { ok: true, output: 'y'.repeat(OUTPUT_BUDGET) })
+    assert.deepEqual(readdirSync(temporary).filter(name => name.startsWith('codemode-output-')), [])
+  })
+})
+
+describe('the executable check of the launcher lookup, run as the real test command', () => {
+  const realRun = async (argv: readonly string[]) => {
+    const ran = spawnSync(argv[0] ?? '', argv.slice(1), { encoding: 'utf8' })
+    return { exitCode: ran.status ?? 127, stdout: ran.stdout, stderr: ran.stderr }
+  }
+
+  it('is true for an executable file and false for a file without the execute bit, a directory and a missing path', async () => {
+    const root = scratchDirectory('executable-check-')
+    try {
+      const executable = join(root, 'tool')
+      writeFileSync(executable, '#!/bin/sh\n')
+      chmodSync(executable, 0o755)
+      const plain = join(root, 'data')
+      writeFileSync(plain, 'x')
+      chmodSync(plain, 0o644)
+      const folder = join(root, 'folder')
+      mkdirSync(folder)
+      const check = isExecutableFile(realRun)
+      assert.equal(await check(executable), true)
+      assert.equal(await check(plain), false)
+      assert.equal(await check(folder), false)
+      assert.equal(await check(join(root, 'absent')), false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('is false when the test command fails to run', async () => {
+    const check = isExecutableFile(async () => ({ exitCode: 127, stdout: '', stderr: 'not found' }))
+    assert.equal(await check('/bin/sh'), false)
+  })
+
+  it('asks test for a regular file that is executable, naming the path twice', async () => {
+    const asked: (readonly string[])[] = []
+    await isExecutableFile(async argv => {
+      asked.push(argv)
+      return { exitCode: 0, stdout: '', stderr: '' }
+    })('/a/b')
+    assert.deepEqual(asked, [['test', '-f', '/a/b', '-a', '-x', '/a/b']])
   })
 })
 
@@ -748,19 +1273,25 @@ describe('a leading strict directive in a script that reads TMPDIR', () => {
 })
 
 describe('the run request parser reads the temporary directory defensively', () => {
-  const request = (tmpdir: unknown): string => JSON.stringify({ code: 'x', timeoutMs: 5, tmpdir })
+  const request = (tmpdir: unknown): string => JSON.stringify({ code: 'x', timeoutMs: 5, token: RUN_TOKEN, tmpdir })
 
   it('keeps an absolute path as is, a space included', () => {
     assert.deepEqual(parseRunRequest(request('/tmp/claude 1000')), {
       code: 'x',
       timeoutMs: 5,
+      token: RUN_TOKEN,
       mcpTools: [],
       tmpdir: '/tmp/claude 1000',
     })
   })
 
   it('leaves the key out of a request without one', () => {
-    assert.deepEqual(parseRunRequest(JSON.stringify({ code: 'x', timeoutMs: 5 })), { code: 'x', timeoutMs: 5, mcpTools: [] })
+    assert.deepEqual(parseRunRequest(JSON.stringify({ code: 'x', timeoutMs: 5, token: RUN_TOKEN })), {
+      code: 'x',
+      timeoutMs: 5,
+      token: RUN_TOKEN,
+      mcpTools: [],
+    })
   })
 
   const malformed: [string, unknown][] = [
@@ -789,7 +1320,7 @@ type DiscoveryRun = { done: DoneMessage; messageTypes: string[]; exitCode: numbe
 async function runDiscovery(code: string, mcpTools: McpTool[]): Promise<DiscoveryRun> {
   const child = spawn('node', [CHILD], { stdio: ['pipe', 'pipe', 'inherit'] })
   const exited = new Promise<number | null>(resolve => child.on('close', resolve))
-  child.stdin.end(JSON.stringify({ code, timeoutMs: 20_000, mcpTools }))
+  child.stdin.end(JSON.stringify({ code, timeoutMs: 20_000, token: RUN_TOKEN, mcpTools }))
   const messageTypes: string[] = []
   let done: DoneMessage | undefined
   for await (const line of createInterface({ input: child.stdout })) {
@@ -999,5 +1530,51 @@ describe('a script finds and calls a tool whose name is not a plain identifier',
       [['mcp__fake-store__seal_record', { id: 7 }]],
     )
     assertCleanExit(outcome)
+  })
+})
+
+describe('the e2e builds the nudge shim before its scenarios', () => {
+  const BUILD = 'cargo build --release --locked --manifest-path shim/Cargo.toml'
+  const roots: string[] = []
+  after(() => {
+    for (const root of roots) rmSync(root, { recursive: true, force: true })
+  })
+
+  /**
+   * Runs the whole e2e from another folder with stand-ins for `cargo` and `claude` that log their calls; the real
+   * `claude` is not on the PATH. The `cargo` stand-in fails unless the manifest it is given resolves where it runs.
+   */
+  function runWithStandIns(cargoExit: number): { status: number | null; stderr: string; commands: string[] } {
+    const root = scratchDirectory('e2e-stand-ins-')
+    roots.push(root)
+    const bin = join(root, 'bin')
+    const log = join(root, 'commands.log')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'cargo'), `#!/bin/sh\necho "cargo $*" >> '${log}'\n[ -f shim/Cargo.toml ] || exit 9\nexit ${cargoExit}\n`, { mode: 0o755 })
+    writeFileSync(join(bin, 'claude'), `#!/bin/sh\necho claude >> '${log}'\n`, { mode: 0o755 })
+    symlinkSync(process.execPath, join(bin, 'node'))
+    const run = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts/e2e.ts')], {
+      cwd: root,
+      env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, TMPDIR: root },
+      encoding: 'utf8',
+      timeout: 120_000,
+    })
+    const commands = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(line => line !== '') : []
+    return { status: run.status, stderr: run.stderr, commands }
+  }
+
+  it('builds once, before the first of the claude sessions of all its scenarios', () => {
+    const { commands } = runWithStandIns(0)
+    const [first, ...sessions] = commands
+    assert.equal(first, BUILD)
+    assert.ok(sessions.length > 1, `sessions: ${sessions.length}`)
+    assert.deepEqual([...new Set(sessions)], ['claude'])
+  })
+
+  it('stops with exit 1 and a line that names the build, with no claude session, when the build fails', () => {
+    const { status, stderr, commands } = runWithStandIns(101)
+    assert.equal(status, 1)
+    assert.deepEqual(commands, [BUILD])
+    assert.match(stderr, /could not build the nudge shim.*cargo build --release --locked --manifest-path shim\/Cargo\.toml/)
   })
 })

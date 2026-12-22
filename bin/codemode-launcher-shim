@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Installs the launcher the mod starts its Linux child through.
+#
+# `codemode-launcher-shim install` puts the pinned release binary at the path the mod reads and
+# exits 0, or exits 1 with one line. A download is installed only when its .sha256 sidecar matches
+# and gh accepts its build provenance, checked against the bundle released beside it. A download
+# that fails a check is refused, never replaced by a build. Without gh, when that check cannot run
+# (no timeout to bound it, Sigstore not reachable, a download missing, any gh error that is not a
+# failed verification), or when the checked download does not run here, it builds the launcher of
+# this checkout with cargo instead, run from launcher/ with any earlier build removed, and fails as
+# cargo does or when the build left no launcher where the mod reads it.
+#
+# `codemode-launcher-shim background` (SessionStart) starts at most one background install of the
+# release, never builds, prints nothing and exits 0.
+#
+# Linux only: elsewhere both of those modes exit 0 with no output.
+#
+# `codemode-launcher-shim verify FILE` checks the build provenance of FILE against FILE.sigstore.json
+# on any platform and exits 0 only when gh accepts it. The release runs it on its own assets.
+#
+# CODEMODE_LAUNCHER_RELEASE_URL replaces the download base (tests use a file:// directory).
+
+CODEMODE_LAUNCHER_VERSION="0.15.0"
+
+readonly repository="ejklock/claude-code-mode"
+readonly base_url="${CODEMODE_LAUNCHER_RELEASE_URL:-https://github.com/$repository/releases/download/v$CODEMODE_LAUNCHER_VERSION}"
+# The mod ignores a relative XDG_DATA_HOME, so the install does too.
+data_home="${XDG_DATA_HOME:-}"
+[[ "$data_home" == /* ]] || data_home="$HOME/.local/share"
+readonly install_dir="$data_home/codemode-launcher/$CODEMODE_LAUNCHER_VERSION"
+readonly binary="$install_dir/codemode-launcher"
+# The mod reads this folder to tell an install under way from a missing launcher.
+readonly lock="$install_dir.lock"
+script_dir="${BASH_SOURCE[0]%/*}"
+[[ "$script_dir" == "${BASH_SOURCE[0]}" ]] && script_dir="."
+
+# Why the last attempt installed nothing, for the line `install` prints.
+reason=""
+
+# Status 1: the download was refused, or could not be put in place.
+refuse() {
+	reason="$1"
+	return 1
+}
+
+# Status 3: the download could not be checked, so a local build may stand in.
+cannot_check() {
+	reason="$1"
+	return 3
+}
+
+asset_name() {
+	case "$(uname -m)" in
+	x86_64 | amd64) printf 'codemode-launcher-x86_64-unknown-linux-gnu\n' ;;
+	aarch64 | arm64) printf 'codemode-launcher-aarch64-unknown-linux-gnu\n' ;;
+	*) return 1 ;;
+	esac
+}
+
+# Sets `reason` to what this machine lacks to download and check a release, or returns 0.
+release_can_be_checked() {
+	command -v gh >/dev/null 2>&1 || { cannot_check "gh is not on PATH to check the download"; return; }
+	command -v curl >/dev/null 2>&1 || { cannot_check "curl is not on PATH to download the launcher"; return; }
+	command -v timeout >/dev/null 2>&1 || { cannot_check "timeout is not on PATH to bound the check"; return; }
+	asset_name >/dev/null || cannot_check "there is no prebuilt launcher for this machine"
+}
+
+# The errors gh 2.106.0 prints when a verification ran and did not pass: the signature, the signer
+# or the digest; then each certificate claim; then a bundle that holds no build provenance.
+says_verification_failed() {
+	case "$1" in
+	*'Error: verifying with issuer "'*) ;;
+	*'Error: expected SourceRepositoryOwnerURI to be '* | *'Error: expected SourceRepositoryURI to be '*) ;;
+	*'Error: expected SourceRepositoryRef to be '* | *'Error: expected SourceRepositoryDigest to be '*) ;;
+	*'Error: expected BuildSignerDigest to be '* | *'Error: expected Issuer to be '*) ;;
+	*'Error: no attestations found with predicate type: '* | *'Error: no attestations were verified'*) ;;
+	*) return 1 ;;
+	esac
+}
+
+# verify_provenance FILE: asks gh whether the release workflow built FILE from the pinned tag, with
+# the bundle beside it, which needs no login. gh exits 1 both for a failed verification and when it
+# could not run one, so only the message of a failed verification refuses FILE. Reading every other
+# failure as "cannot check" is safe: what stands in then is a build of this checkout.
+verify_provenance() {
+	local output status bound=()
+	# macOS has no timeout(1), so `verify` runs gh unbounded there. An install never gets here
+	# without it: release_can_be_checked asks for it first.
+	command -v timeout >/dev/null 2>&1 && bound=(timeout 120)
+	output="$("${bound[@]}" gh attestation verify "$1" \
+		--hostname github.com \
+		--bundle "$1.sigstore.json" \
+		--repo "$repository" \
+		--signer-workflow "$repository/.github/workflows/release.yml" \
+		--source-ref "refs/tags/v$CODEMODE_LAUNCHER_VERSION" </dev/null 2>&1)"
+	status=$?
+	((status == 0)) && return 0
+	output="${output//$'\n'/ }"
+	if says_verification_failed "$output"; then
+		refuse "the build provenance of the download did not verify: ${output:0:300}"
+	else
+		cannot_check "gh could not check the download (exit $status${output:+: ${output:0:200}})"
+	fi
+}
+
+# Renames a copy made in the install directory: atomic, so a racing run never starts a half-written
+# binary.
+put_in_place() {
+	local candidate
+	if ! mkdir -p "$install_dir" || ! candidate="$(mktemp "$install_dir/.codemode-launcher.XXXXXX")"; then
+		refuse "could not write in $install_dir"
+		return
+	fi
+	if cp "$1" "$candidate" && chmod 755 "$candidate" && mv -f "$candidate" "$binary"; then
+		return 0
+	fi
+	rm -f "$candidate"
+	refuse "could not copy the launcher into $install_dir"
+}
+
+# download_and_install WORK ASSET: the sidecar, then the provenance, then the version, which runs
+# the binary only once both checks passed.
+download_and_install() {
+	local file="$1/$2" name digest actual printed status
+	for name in "$2" "$2.sha256" "$2.sigstore.json"; do
+		curl -fsSL --max-time 60 -o "$1/$name" "$base_url/$name" </dev/null 2>/dev/null ||
+			{ cannot_check "could not download $name from the release"; return; }
+	done
+	digest="$(awk 'NR==1{print $1}' "$file.sha256")"
+	actual="$(sha256sum "$file" | awk '{print $1}')"
+	[[ "$digest" =~ ^[0-9a-f]{64}$ && "$actual" == "$digest" ]] ||
+		{ refuse "the .sha256 sidecar of $2 does not match the download"; return; }
+	verify_provenance "$file" || return
+	chmod 755 "$file"
+	printed="$("$file" --version </dev/null 2>/dev/null)"
+	status=$?
+	# 126 and 127, or silence: an older C library, a missing loader or a temporary folder that runs
+	# nothing, which a build on this machine does not share.
+	if ((status == 126 || status == 127)) || [[ -z "$printed" ]]; then
+		cannot_check "the checked download does not run on this machine (exit $status)"
+		return
+	fi
+	[[ "$printed" == "$CODEMODE_LAUNCHER_VERSION" ]] ||
+		{ refuse "the download does not report version $CODEMODE_LAUNCHER_VERSION"; return; }
+	put_in_place "$file"
+}
+
+install_pinned() {
+	local work status
+	release_can_be_checked || return
+	work="$(mktemp -d "${TMPDIR:-/tmp}/codemode-launcher-shim.XXXXXX")" ||
+		{ refuse "could not make a temporary directory"; return; }
+	download_and_install "$work" "$(asset_name)"
+	status=$?
+	rm -rf "$work"
+	return "$status"
+}
+
+# The build the mod reads when no release is installed. cargo runs from the crate's folder: it reads
+# .cargo/config.toml from its working directory upwards, so from the caller's folder it would take
+# the rustc-wrapper or the build target of whatever project that is. The target directory is named
+# so that a CARGO_TARGET_DIR of the user's cannot move it elsewhere. A build target of theirs still
+# moves it into a folder of the target's name, so an earlier build is removed first and the path the
+# mod reads is checked after this one.
+build_from_checkout() {
+	local root built
+	if ! command -v cargo >/dev/null 2>&1; then
+		printf 'codemode-launcher-shim: %s, and cargo is not on PATH to build the launcher\n' "$reason" >&2
+		return 1
+	fi
+	printf 'codemode-launcher-shim: %s; building the launcher with cargo\n' "$reason" >&2
+	root="$(cd "$script_dir/.." && pwd)" || return 1
+	built="$root/launcher/target/release/codemode-launcher"
+	if ! rm -f "$built"; then
+		printf 'codemode-launcher-shim: could not remove the earlier build at %s\n' "$built" >&2
+		return 1
+	fi
+	(cd "$root/launcher" && cargo build --release --locked --manifest-path "$root/launcher/Cargo.toml" --target-dir "$root/launcher/target" </dev/null) || return
+	[[ -f "$built" && -x "$built" ]] && return 0
+	printf 'codemode-launcher-shim: cargo left no launcher at %s; unset CARGO_BUILD_TARGET and build.target in your cargo config, then install again\n' "$built" >&2
+	return 1
+}
+
+# One background install at a time; a failed attempt is retried after ten minutes. No lock is
+# taken when nothing could be downloaded and checked, so the mod does not report an install then.
+install_in_background() {
+	release_can_be_checked || return
+	mkdir -p "${install_dir%/*}" 2>/dev/null || return
+	if [[ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]]; then
+		rmdir "$lock" 2>/dev/null
+	fi
+	mkdir "$lock" 2>/dev/null || return
+	(install_pinned && rmdir "$lock") </dev/null >/dev/null 2>&1 &
+	disown 2>/dev/null
+}
+
+main() {
+	local status
+	case "${1:-}" in
+	install | background) ;;
+	verify)
+		verify_provenance "${2:-}" && return 0
+		printf 'codemode-launcher-shim: %s\n' "$reason" >&2
+		return 1
+		;;
+	*)
+		printf 'usage: codemode-launcher-shim install|background|verify FILE\n' >&2
+		return 2
+		;;
+	esac
+	[[ "$(uname -s)" == Linux ]] || return 0
+	[[ -f "$binary" && -x "$binary" ]] && return 0
+	if [[ "$1" == background ]]; then
+		install_in_background
+		return 0
+	fi
+	install_pinned
+	status=$?
+	case "$status" in
+	0) return 0 ;;
+	3) build_from_checkout ;;
+	*)
+		printf 'codemode-launcher-shim: %s; nothing was installed\n' "$reason" >&2
+		return "$status"
+		;;
+	esac
+}
+
+main "$@"

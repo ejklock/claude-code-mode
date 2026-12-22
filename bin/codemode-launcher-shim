@@ -20,7 +20,7 @@
 #
 # CODEMODE_LAUNCHER_RELEASE_URL replaces the download base (tests use a file:// directory).
 
-CODEMODE_LAUNCHER_VERSION="0.15.0"
+CODEMODE_LAUNCHER_VERSION="0.16.0"
 
 readonly repository="ejklock/claude-code-mode"
 readonly base_url="${CODEMODE_LAUNCHER_RELEASE_URL:-https://github.com/$repository/releases/download/v$CODEMODE_LAUNCHER_VERSION}"

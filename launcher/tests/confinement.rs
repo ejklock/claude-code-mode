@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1467,14 +1468,157 @@ fn run_directory_still_allows_a_socket_a_file_and_a_subdirectory() {
          out(attempt(() => fs.rmSync(dir + '/sub/file.txt')));\n\
          const server = net.createServer();\n\
          server.on('error', (error) => { out('server:' + error.code); process.exit(0); });\n\
-         server.listen(dir + '/answer.sock', () => { out('listening'); process.exit(0); });",
+         server.listen(dir + '/answer.sock', () => { out('listening'); out(attempt(() => fs.rmSync(dir + '/answer.sock'))); process.exit(0); });",
         &[],
         &setup.home,
         &setup.tmpdir,
     );
 
     assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
-    assert_eq!(run.lines(), ["ok", "ok", "ok", "listening"]);
+    assert_eq!(run.lines(), ["ok", "ok", "ok", "listening", "ok"]);
+}
+
+/// Makes each raw syscall named as `name=number` after the first argument, on the file that argument names and on a
+/// file it creates in the run directory, and prints how each call ended. The file outside the read list cannot be
+/// opened for reading, so its descriptor is an `O_PATH` one.
+const METADATA_PROBE: &str = r#"
+import ctypes, errno, os, sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+AT_FDCWD = -100
+MODE = 0o644
+
+outside = sys.argv[1]
+inside = os.environ['CODEMODE_RUN_DIR'] + '/inside'
+with open(inside, 'w') as created:
+    created.write('x')
+
+for target, path, flags in (('outside', outside, os.O_PATH), ('inside', inside, os.O_RDONLY)):
+    descriptor = os.open(path, flags)
+    name, owner = path.encode(), (os.getuid(), os.getgid())
+    arguments = {
+        'chmod': (name, MODE),
+        'fchmod': (descriptor, MODE),
+        'fchmodat': (AT_FDCWD, name, MODE),
+        'fchmodat2': (AT_FDCWD, name, MODE, 0),
+        'chown': (name, *owner),
+        'fchown': (descriptor, *owner),
+        'lchown': (name, *owner),
+        'fchownat': (AT_FDCWD, name, *owner, 0),
+        'utime': (name, None),
+        'utimes': (name, None),
+        'futimesat': (AT_FDCWD, name, None),
+        'utimensat': (AT_FDCWD, name, None, 0),
+    }
+    for pair in sys.argv[2:]:
+        call, number = pair.split('=')
+        passed = [ctypes.c_long(value) if isinstance(value, int) else value for value in arguments[call]]
+        ctypes.set_errno(0)
+        result = libc.syscall(ctypes.c_long(int(number)), *passed)
+        print(target, call, 'ok' if result == 0 else errno.errorcode[ctypes.get_errno()])
+"#;
+
+/// The syscalls that change the mode of a file, as this target numbers them.
+const MODE_SYSCALLS: &[(&str, libc::c_long)] = &[
+    #[cfg(target_arch = "x86_64")]
+    ("chmod", libc::SYS_chmod),
+    ("fchmod", libc::SYS_fchmod),
+    ("fchmodat", libc::SYS_fchmodat),
+    ("fchmodat2", libc::SYS_fchmodat2),
+];
+
+/// The syscalls that change the owner of a file, as this target numbers them.
+const OWNER_SYSCALLS: &[(&str, libc::c_long)] = &[
+    #[cfg(target_arch = "x86_64")]
+    ("chown", libc::SYS_chown),
+    ("fchown", libc::SYS_fchown),
+    #[cfg(target_arch = "x86_64")]
+    ("lchown", libc::SYS_lchown),
+    ("fchownat", libc::SYS_fchownat),
+];
+
+/// The syscalls that change the times of a file, as this target numbers them.
+const TIME_SYSCALLS: &[(&str, libc::c_long)] = &[
+    #[cfg(target_arch = "x86_64")]
+    ("utime", libc::SYS_utime),
+    #[cfg(target_arch = "x86_64")]
+    ("utimes", libc::SYS_utimes),
+    #[cfg(target_arch = "x86_64")]
+    ("futimesat", libc::SYS_futimesat),
+    ("utimensat", libc::SYS_utimensat),
+];
+
+/// The mode of a file and its access, modification and status change times, each in seconds and nanoseconds.
+fn mode_and_times(path: &Path) -> (u32, [i64; 6]) {
+    let metadata = fs::metadata(path).expect("read the metadata");
+    (
+        metadata.mode() & 0o7777,
+        [
+            metadata.atime(),
+            metadata.atime_nsec(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ],
+    )
+}
+
+/// Runs the calls inside the confinement and checks that each fails with `EPERM`, on a file outside the read list and
+/// on one in the run directory, and that the outside file keeps its mode and times.
+fn assert_refused_on_every_file(calls: &[(&str, libc::c_long)]) {
+    let setup = Setup::new();
+    let outside = setup.outside("owner.txt");
+    fs::write(&outside, "private").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&outside)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new()
+                .set_accessed(long_ago)
+                .set_modified(long_ago),
+        )
+        .unwrap();
+    let before = mode_and_times(&outside);
+    let named: Vec<String> = calls
+        .iter()
+        .map(|(name, number)| format!("{name}={number}"))
+        .collect();
+    let mut args = vec!["--", "python3", "-c", METADATA_PROBE, path_str(&outside)];
+    args.extend(named.iter().map(String::as_str));
+
+    let run = run_launcher(&args, &setup.home, &setup.tmpdir);
+
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    let refused: Vec<String> = ["outside", "inside"]
+        .iter()
+        .flat_map(|target| {
+            calls
+                .iter()
+                .map(move |(name, _)| format!("{target} {name} EPERM"))
+        })
+        .collect();
+    assert_eq!(run.lines(), refused);
+    assert_eq!(mode_and_times(&outside), before);
+}
+
+#[test]
+fn metadata_changes_of_the_mode_are_refused_with_eperm() {
+    assert_refused_on_every_file(MODE_SYSCALLS);
+}
+
+#[test]
+fn metadata_changes_of_the_owner_are_refused_with_eperm() {
+    assert_refused_on_every_file(OWNER_SYSCALLS);
+}
+
+#[test]
+fn metadata_changes_of_the_times_are_refused_with_eperm() {
+    assert_refused_on_every_file(TIME_SYSCALLS);
 }
 
 /// Fails the test, naming the right, when the running kernel has no Landlock, so a right that cannot be enforced is

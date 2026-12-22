@@ -1532,3 +1532,49 @@ describe('a script finds and calls a tool whose name is not a plain identifier',
     assertCleanExit(outcome)
   })
 })
+
+describe('the e2e builds the nudge shim before its scenarios', () => {
+  const BUILD = 'cargo build --release --locked --manifest-path shim/Cargo.toml'
+  const roots: string[] = []
+  after(() => {
+    for (const root of roots) rmSync(root, { recursive: true, force: true })
+  })
+
+  /**
+   * Runs the whole e2e from another folder with stand-ins for `cargo` and `claude` that log their calls; the real
+   * `claude` is not on the PATH. The `cargo` stand-in fails unless the manifest it is given resolves where it runs.
+   */
+  function runWithStandIns(cargoExit: number): { status: number | null; stderr: string; commands: string[] } {
+    const root = scratchDirectory('e2e-stand-ins-')
+    roots.push(root)
+    const bin = join(root, 'bin')
+    const log = join(root, 'commands.log')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'cargo'), `#!/bin/sh\necho "cargo $*" >> '${log}'\n[ -f shim/Cargo.toml ] || exit 9\nexit ${cargoExit}\n`, { mode: 0o755 })
+    writeFileSync(join(bin, 'claude'), `#!/bin/sh\necho claude >> '${log}'\n`, { mode: 0o755 })
+    symlinkSync(process.execPath, join(bin, 'node'))
+    const run = spawnSync(process.execPath, [join(PLUGIN_ROOT, 'scripts/e2e.ts')], {
+      cwd: root,
+      env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, TMPDIR: root },
+      encoding: 'utf8',
+      timeout: 120_000,
+    })
+    const commands = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(line => line !== '') : []
+    return { status: run.status, stderr: run.stderr, commands }
+  }
+
+  it('builds once, before the first of the claude sessions of all its scenarios', () => {
+    const { commands } = runWithStandIns(0)
+    const [first, ...sessions] = commands
+    assert.equal(first, BUILD)
+    assert.ok(sessions.length > 1, `sessions: ${sessions.length}`)
+    assert.deepEqual([...new Set(sessions)], ['claude'])
+  })
+
+  it('stops with exit 1 and a line that names the build, with no claude session, when the build fails', () => {
+    const { status, stderr, commands } = runWithStandIns(101)
+    assert.equal(status, 1)
+    assert.deepEqual(commands, [BUILD])
+    assert.match(stderr, /could not build the nudge shim.*cargo build --release --locked --manifest-path shim\/Cargo\.toml/)
+  })
+})

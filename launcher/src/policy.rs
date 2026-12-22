@@ -86,12 +86,25 @@ const NOT_STREAM_TYPE: &[Condition] = &[
     differs(1, STREAM_TYPES[3]),
 ];
 
+/// A rule that refuses a syscall whatever its arguments are.
+#[cfg(target_os = "linux")]
+const fn refused(syscall: i64) -> DenyRule {
+    DenyRule {
+        syscall,
+        conditions: &[],
+    }
+}
+
 /// Every rule of the seccomp filter. A syscall that no rule matches is allowed.
 ///
 /// The command may create only `AF_UNIX` stream sockets, alone or as a pair, and never `connect()`: it binds, listens
 /// and accepts on a socket in its run directory, and the caller connects to it. A datagram pair is refused because
 /// `sendto()` on it reaches a path without `connect()`. `io_uring_setup` is refused because io_uring can open sockets
 /// without `socket()`.
+///
+/// The chmod, chown and utimes families are refused for every path, the run directory included: Landlock does not
+/// cover the mode, the owner or the times of a file, and seccomp cannot read a path. Some targets number only part of
+/// each family.
 #[cfg(target_os = "linux")]
 pub const DENY_RULES: &[DenyRule] = &[
     DenyRule {
@@ -148,6 +161,48 @@ pub const DENY_RULES: &[DenyRule] = &[
         syscall: libc::SYS_io_uring_setup | X32_SYSCALL_BIT,
         conditions: &[],
     },
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_chmod),
+    refused(libc::SYS_fchmod),
+    refused(libc::SYS_fchmodat),
+    refused(libc::SYS_fchmodat2),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_chown),
+    refused(libc::SYS_fchown),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_lchown),
+    refused(libc::SYS_fchownat),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_utime),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_utimes),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_futimesat),
+    refused(libc::SYS_utimensat),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_chmod | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_fchmod | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_fchmodat | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_fchmodat2 | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_chown | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_fchown | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_lchown | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_fchownat | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_utime | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_utimes | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_futimesat | X32_SYSCALL_BIT),
+    #[cfg(target_arch = "x86_64")]
+    refused(libc::SYS_utimensat | X32_SYSCALL_BIT),
 ];
 
 /// Whether the seccomp filter lets a syscall through.

@@ -1,5 +1,6 @@
 //! Kani proofs of the launcher's decisions: that it runs the command only after every confinement step succeeded,
-//! which sockets the seccomp policy lets through, and that the read list never covers the root or the home.
+//! which sockets and other syscalls the seccomp policy lets through, and that the read list never covers the root or
+//! the home.
 //!
 //! The proofs cover this crate's own code. They do not cover the filter program the seccomp crate generates from the
 //! policy, nor the kernel; the tests that load the filter and call the kernel cover those.
@@ -135,8 +136,9 @@ fn exec_happens_only_after_every_confinement_step() {
     }
 }
 
-/// The syscall numbers of the socket calls the policy filters by argument, and of the calls it refuses outright, as
-/// the kernel numbers them on this architecture, with the numbers of the x32 ABI on x86-64.
+/// The syscall numbers of the socket calls the policy filters by argument, and of the calls it refuses outright, the
+/// metadata changes included, as the kernel numbers them on this architecture, with the numbers of the x32 ABI on
+/// x86-64.
 #[cfg(target_os = "linux")]
 mod socket_calls {
     /// The bit that marks an x32 syscall number on x86-64, written out so the expectation does not read the policy.
@@ -158,6 +160,41 @@ mod socket_calls {
             || (cfg!(target_arch = "x86_64")
                 && (syscall == libc::SYS_connect | X32
                     || syscall == libc::SYS_io_uring_setup | X32))
+            || changes_metadata(syscall)
+    }
+
+    /// Whether the call changes the mode, the owner or the times of a file: the chmod, chown and utimes families,
+    /// with their x32 numbers on x86-64.
+    pub fn changes_metadata(syscall: i64) -> bool {
+        let number = syscall & !X32;
+        matches!(
+            number,
+            libc::SYS_fchmod
+                | libc::SYS_fchmodat
+                | libc::SYS_fchmodat2
+                | libc::SYS_fchown
+                | libc::SYS_fchownat
+                | libc::SYS_utimensat
+        ) || is_an_older_metadata_call(number)
+    }
+
+    /// The members of the three families that only the older syscall tables number.
+    #[cfg(target_arch = "x86_64")]
+    fn is_an_older_metadata_call(number: i64) -> bool {
+        matches!(
+            number,
+            libc::SYS_chmod
+                | libc::SYS_chown
+                | libc::SYS_lchown
+                | libc::SYS_utime
+                | libc::SYS_utimes
+                | libc::SYS_futimesat
+        )
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn is_an_older_metadata_call(_number: i64) -> bool {
+        false
     }
 }
 
@@ -171,11 +208,11 @@ fn is_unix_stream(arguments: [u64; 6]) -> bool {
 }
 
 /// For every syscall number and every value of the six arguments, the policy lets through a socket or socket pair
-/// exactly when it is an `AF_UNIX` stream socket, refuses `connect` and `io_uring_setup`, and lets any other call
-/// through.
+/// exactly when it is an `AF_UNIX` stream socket, refuses `connect`, `io_uring_setup` and the chmod, chown and utimes
+/// families, and lets any other call through.
 #[cfg(target_os = "linux")]
 #[kani::proof]
-#[kani::unwind(20)]
+#[kani::unwind(40)]
 fn only_unix_stream_sockets_and_no_connect_are_allowed() {
     let syscall: i64 = kani::any();
     let arguments: [u64; 6] = kani::any();
@@ -190,14 +227,16 @@ fn only_unix_stream_sockets_and_no_connect_are_allowed() {
     assert_eq!(allowed, expected);
 }
 
-/// The proof above reaches each of its three kinds of syscall.
+/// The proof above reaches each of its kinds of syscall: one that creates a socket, one refused outright, a change of
+/// metadata among these, and any other.
 #[cfg(target_os = "linux")]
 #[kani::proof]
-#[kani::unwind(20)]
+#[kani::unwind(40)]
 fn the_socket_proof_reaches_every_kind_of_syscall() {
     let syscall: i64 = kani::any();
     kani::cover!(socket_calls::creates_a_socket(syscall));
     kani::cover!(socket_calls::is_refused_outright(syscall));
+    kani::cover!(socket_calls::changes_metadata(syscall));
     kani::cover!(
         !socket_calls::creates_a_socket(syscall) && !socket_calls::is_refused_outright(syscall)
     );

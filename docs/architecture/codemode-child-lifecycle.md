@@ -36,7 +36,7 @@ stateDiagram-v2
 - `spawned`: the launcher process exists and has applied no restriction yet.
 - `no_new_privs`: `PR_SET_NO_NEW_PRIVS` is set, so neither the launcher nor Node can gain privileges.
 - `landlocked`: the Landlock ruleset is enforced: reads under the read list only, writes under `CODEMODE_RUN_DIR` only.
-- `seccomped`: the seccomp filter is loaded and every descriptor from 3 up is marked close-on-exec, except the write end of the cleanup helper's pipe, which the command keeps so that the helper removes the run directory when the command ends: only `AF_UNIX` stream sockets and stream socket pairs can be created, and every other socket or pair, every `connect()` and `io_uring_setup` fail with `EPERM`; the child can still bind, listen and accept on the bridge socket.
+- `seccomped`: the seccomp filter is loaded and every descriptor from 3 up is marked close-on-exec, except the write end of the cleanup helper's pipe, which the command keeps so that the helper removes the run directory when the command ends: only `AF_UNIX` stream sockets and stream socket pairs can be created, and every other socket or pair, every `connect()`, `io_uring_setup` and every call of the chmod, chown and utimes families, on any path, fail with `EPERM`; the child can still bind, listen and accept on the bridge socket.
 - `node_running`: the launcher has exec'd Node with the child's entry script.
 - `done`: the child exited.
 - `refused`: a confinement step failed, or Landlock is not supported; Node never runs.

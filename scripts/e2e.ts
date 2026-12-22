@@ -2,6 +2,7 @@
  * Runs the whole path headless: a real `claude -p` session loads this plugin,
  * the model calls the codemode tool, and the script's nested calls meet real
  * permission rules and modes. It spends model tokens; run it once per change to prove.
+ * It first builds the nudge shim in `shim/`, and exits 1 before any session when that build fails.
  * `node scripts/e2e.ts '<scenario name>'` runs that one scenario alone; a name that matches none exits 1 and lists them.
  */
 import { spawn, spawnSync } from 'node:child_process'
@@ -16,6 +17,8 @@ const TOOL = 'mcp__codemode__codemode'
 const FIXTURE = join(ROOT, 'test/fixtures/sample.txt')
 const FIXTURE_CONTENT = 'sample-fixture-content-7f3a'
 const RUN_TIMEOUT_MS = 300_000
+const BUILD_TIMEOUT_MS = 600_000
+const SHIM_BUILD = ['build', '--release', '--locked', '--manifest-path', 'shim/Cargo.toml']
 
 const SCRIPT = [
   `text(await tools.Read({ file_path: ${JSON.stringify(FIXTURE)} }))`,
@@ -596,11 +599,26 @@ function describeFailure({ name, run }: Outcome): string {
   return `${name}: claude exit status ${run.status}\nstderr:\n${run.stderr}\nstdout:\n${run.stdout.slice(-6000)}`
 }
 
+/**
+ * Builds the nudge shim of this checkout. Each scenario has an empty data home, so `bin/codemode-nudge-shim` finds no
+ * installed binary there and runs this build.
+ *
+ * @returns whether cargo reported success; a cargo that cannot start, or does not end in time, did not
+ */
+function buildNudgeShim(): boolean {
+  const build = spawnSync('cargo', SHIM_BUILD, { cwd: ROOT, stdio: ['ignore', 'ignore', 'inherit'], timeout: BUILD_TIMEOUT_MS })
+  return build.status === 0
+}
+
 /** With a scenario's name, only that scenario runs (the baseline does not); with none, the baseline and every scenario run. */
 function main(only: string | undefined): number {
   const chosen = only === undefined ? SCENARIOS : SCENARIOS.filter(scenario => scenario.name === only)
   if (chosen.length === 0) {
     process.stderr.write(`no scenario is named ${JSON.stringify(only)}; the scenarios are:\n${SCENARIOS.map(scenario => `  ${scenario.name}`).join('\n')}\n`)
+    return 1
+  }
+  if (!buildNudgeShim()) {
+    process.stderr.write(`could not build the nudge shim the scenarios run: \`cargo ${SHIM_BUILD.join(' ')}\` failed\n`)
     return 1
   }
   const scratch = mkdtempSync(join(tmpdir(), 'codemode-e2e-'))

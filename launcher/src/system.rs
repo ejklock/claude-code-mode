@@ -799,9 +799,11 @@ mod kernel {
             checked: u64,
             mismatches: u64,
             first_mismatch: [u64; 3],
+            /// The descriptors, besides its report pipe, the child held while it probed.
+            inherited: u64,
         }
 
-        const SWEEP_WORDS: usize = 5;
+        const SWEEP_WORDS: usize = 6;
 
         /// Flag combinations the kernel may see in the type argument of `socket()`.
         const TYPE_FLAGS: [u64; 7] = [
@@ -856,10 +858,15 @@ mod kernel {
                 checked: words[0],
                 mismatches: words[1],
                 first_mismatch: [words[2], words[3], words[4]],
+                inherited: words[5],
             }
         }
 
+        /// Probe every swept input in this forked child, write the findings to `report` and end the child. Every other
+        /// descriptor is closed first: a probe made without a filter cannot change a file through one, and the child,
+        /// which lives for seconds, holds no pipe end of another test.
         fn sweep_child(program: Option<&BpfProgram>, report: libc::c_int) -> ! {
+            crate::system::close_all_except(report, report);
             if let Some(program) = program {
                 // SAFETY: PR_SET_NO_NEW_PRIVS takes constant arguments.
                 let set = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
@@ -869,6 +876,7 @@ mod kernel {
                 }
             }
             let mut words = [0u64; SWEEP_WORDS];
+            words[5] = descriptors_other_than(report);
             sweep_inputs(&mut |syscall, arguments| {
                 let allowed = kernel_allows(syscall, arguments);
                 words[0] += 1;
@@ -886,6 +894,15 @@ mod kernel {
                 libc::write(report, words.as_ptr().cast(), std::mem::size_of_val(&words));
                 libc::_exit(0)
             }
+        }
+
+        /// How many descriptors other than `kept` this process holds open, counted without allocating.
+        fn descriptors_other_than(kept: libc::c_int) -> u64 {
+            (0..crate::system::FALLBACK_CLOSE_LIMIT)
+                .filter(|descriptor| *descriptor != kept)
+                // SAFETY: F_GETFD only reads the flags, and fails for a descriptor that is not open.
+                .filter(|descriptor| unsafe { libc::fcntl(*descriptor, libc::F_GETFD) } >= 0)
+                .count() as u64
         }
 
         /// Make one call and report whether the kernel let it through, that is, did not fail it with `EPERM`.
@@ -952,6 +969,48 @@ mod kernel {
             x32(libc::SYS_connect),
             #[cfg(target_arch = "x86_64")]
             x32(libc::SYS_io_uring_setup),
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_chmod,
+            libc::SYS_fchmod,
+            libc::SYS_fchmodat,
+            libc::SYS_fchmodat2,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_chown,
+            libc::SYS_fchown,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_lchown,
+            libc::SYS_fchownat,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_utime,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_utimes,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_futimesat,
+            libc::SYS_utimensat,
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_chmod),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_fchmod),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_fchmodat),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_fchmodat2),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_chown),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_fchown),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_lchown),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_fchownat),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_utime),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_utimes),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_futimesat),
+            #[cfg(target_arch = "x86_64")]
+            x32(libc::SYS_utimensat),
         ];
 
         /// Argument patterns for the syscalls the policy does not look into: zeros, all ones, one and an invalid
@@ -1001,6 +1060,32 @@ mod kernel {
                 "first mismatch {:?}",
                 found.first_mismatch
             );
+        }
+
+        #[test]
+        fn the_sweep_probes_every_syscall_the_policy_has_a_rule_for() {
+            let mut probed = std::collections::BTreeSet::new();
+            sweep_inputs(&mut |syscall, _| {
+                probed.insert(syscall);
+            });
+
+            let missed: Vec<i64> = DENY_RULES
+                .iter()
+                .map(|rule| rule.syscall)
+                .filter(|syscall| !probed.contains(syscall))
+                .collect();
+
+            assert_eq!(missed, Vec::<i64>::new());
+        }
+
+        #[test]
+        fn the_sweep_child_holds_no_descriptor_of_its_parent() {
+            let held = std::fs::File::open("/dev/null").unwrap();
+
+            let found = sweep(None);
+
+            drop(held);
+            assert_eq!(found.inherited, 0, "{found:?}");
         }
 
         #[test]

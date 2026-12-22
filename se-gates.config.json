@@ -1,0 +1,7 @@
+{
+  "quality": {
+    "mode": "blocking",
+    "ignore": [".claude-plugin/types/**"],
+    "ignore_reason": "Declarations of the mods API, written whole by Claude Code itself; an edit here is lost the next time it writes them."
+  }
+}

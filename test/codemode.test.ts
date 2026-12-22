@@ -71,9 +71,17 @@ type Plan = {
 /** An answer the mod posted: `body` without the run's token, which `token` holds. */
 type Post = { url: string; socketPath: string | undefined; body: Record<string, unknown>; token: unknown }
 
+type PostedBody = string | { readonly base64: string } | undefined
+
+/** What a posted body holds. The bridge posts text only; the engine's type also allows bytes. */
+function postedOf(body: PostedBody): Record<string, unknown> {
+  if (typeof body === 'object') throw new Error('the bridge posted bytes, not text')
+  return JSON.parse(body ?? '{}') as Record<string, unknown>
+}
+
 /** The answer in a posted body, without the token every body carries; the token has its own tests. */
-function answerOf(posted: string | undefined): Record<string, unknown> {
-  const { token: _token, ...answer } = JSON.parse(posted ?? '{}') as Record<string, unknown>
+function answerOf(body: PostedBody): Record<string, unknown> {
+  const { token: _token, ...answer } = postedOf(body)
   return answer
 }
 
@@ -172,7 +180,7 @@ function standInPosts(on: On, refused: boolean, posts: Post[], waiters: { count:
       url: e.url,
       socketPath: e.init?.socketPath,
       body: answerOf(e.init?.body),
-      token: (JSON.parse(e.init?.body ?? '{}') as { token?: unknown }).token,
+      token: postedOf(e.init?.body).token,
     })
     for (const waiter of waiters) if (posts.length >= waiter.count) waiter.release()
     return { value: { status: 204, ok: true, headers: {}, text: '' } }

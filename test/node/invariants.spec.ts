@@ -239,6 +239,49 @@ describe('the codemode tool declares the MCP hints the build takes', () => {
   })
 })
 
+const WRITTEN_BY = /^\/\/ Written by Claude Code (\d+\.\d+\.\d+)\.$/m
+const CI_VERSION = /@anthropic-ai\/claude-code@(\d+\.\d+\.\d+)/g
+
+function newestOf(versions: string[]): string | undefined {
+  return versions.toSorted((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1)
+}
+
+/** Why the committed declarations and CI do not follow the same Claude Code; `undefined` when they do. */
+function declarationsProblem(typesText: string, ciText: string): string | undefined {
+  const written = WRITTEN_BY.exec(typesText)?.[1]
+  if (written === undefined) return 'the declarations do not name the Claude Code that wrote them'
+  const newest = newestOf([...ciText.matchAll(CI_VERSION)].map(match => match[1] ?? ''))
+  if (newest === undefined) return 'CI names no Claude Code version'
+  if (written === newest) return undefined
+  return `the declarations were written by Claude Code ${written} and the newest CI runs is ${newest}: move both together`
+}
+
+describe('the mods API declarations follow the newest Claude Code CI runs', () => {
+  const types = (version: string): string => `// Written by Claude Code ${version}.\n// The declarations.\n`
+  const ci = (...versions: string[]): string =>
+    versions.map(version => `      - run: npx -y @anthropic-ai/claude-code@${version} plugin test .\n`).join('')
+
+  it('the real tree passes', () => {
+    const written = readFileSync(join(ROOT, '.claude-plugin/types/claude-code/index.d.ts'), 'utf8')
+    const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8')
+    assert.equal(declarationsProblem(written, workflow), undefined)
+  })
+
+  it('the newest of several versions counts, by number and in any order', () => {
+    assert.equal(declarationsProblem(types('2.1.1000'), ci('2.1.1000', '2.1.291', '2.1.354')), undefined)
+  })
+
+  it('declarations of an older or a newer version fail naming both', () => {
+    assert.match(declarationsProblem(types('2.1.291'), ci('2.1.291', '2.1.354')) ?? '', /2\.1\.291 .*2\.1\.354/)
+    assert.match(declarationsProblem(types('2.1.355'), ci('2.1.291', '2.1.354')) ?? '', /2\.1\.355 .*2\.1\.354/)
+  })
+
+  it('declarations with no version, and a CI with none, fail', () => {
+    assert.match(declarationsProblem('declare module "claude-code" {}', ci('2.1.354')) ?? '', /do not name/)
+    assert.match(declarationsProblem(types('2.1.354'), 'jobs: {}') ?? '', /CI names no/)
+  })
+})
+
 describe('the pi-codemode pin is exact', () => {
   const manifest = (version: string): string =>
     JSON.stringify({ dependencies: { [PINNED_PACKAGE]: version } })

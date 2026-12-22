@@ -20,6 +20,7 @@ timestamp: 2026-12-22T03:29:03Z
 - **Decided by the owner on 2026-12-22**: S1, the `TMPDIR` read only for a script that uses it; the hooks and the progress drawing stay for later.
 - **Chosen by the session on 2026-12-22**: "uses it" is the script's text containing `TMPDIR`. A script that only writes `$TMPDIR` in a shell command still pays for the read, which is harmless; one that builds or escapes the name gets `undefined` until another script of the session makes the read. A value the session already has goes to every script, as before.
 - **S1 implemented on 2026-12-22**: plugin tests 628 of 628, the `TMPDIR the Bash tool` scenario of `scripts/e2e.ts` 4 of 4. First script of a fresh session with two Reads, released 0.16.0 against the change, alternating at a load average of about 25: 5422 against 715 ms, 6007 against 1230 ms, 9606 against 812 ms (A1 and A2 hold).
+- **S1 released in 0.16.1 on 2026-12-22**: three fresh sessions with the installed plugin ran the same script in 365, 368 and 739 ms. S2 is open, so this issue stays open.
 
 ### Measured on 2026-12-22
 

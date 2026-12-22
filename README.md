@@ -26,7 +26,17 @@
 
 ### Benchmarks
 
-Measured with no model in the loop ([`node scripts/overhead.ts`](scripts/overhead.ts), 15 runs per size): the bridge costs **~98 ms to open** (child start, sandbox, socket, close) and **~0.1–0.3 ms per nested call** — 100 sequential calls add ~3 ms, within run-to-run noise. The bridge is expensive to open and nearly free to use.
+Measured with no model in the loop and instant answers ([`node scripts/overhead.ts`](scripts/overhead.ts), 2026-10-06, 15 runs per size): the bridge costs **~98 ms to open** (child start, sandbox, socket, close) and **~0.1–0.3 ms per nested call** — 100 sequential calls add ~3 ms, within run-to-run noise. The bridge is expensive to open and nearly free to use.
+
+In a real session, the time goes to what Claude Code does around each nested call, not to the bridge. Measured on 2026-12-22 on a busy 14-core Linux machine (Claude Code 2.1.354, medians, [issue 0045](docs/issues/0045-the-first-script-of-a-session-starts-without-a-hidden-bash-call-and-nested-calls-do-not-wait-for-the-progress-drawing.md)):
+
+| One nested `Bash` call of `echo` | Time |
+|---|---|
+| With Claude Code's Bash sandbox, the user's hooks and plugins | 716 to 776 ms |
+| The same without the sandbox | 68 to 87 ms |
+| Without the sandbox, the user's hooks and other plugins | 36 to 43 ms |
+
+So, with the sandbox on, prefer `tools.Read` to a `cat`, and join related commands in one `tools.Bash` call (`git status && git log -3`). The first Bash call of a session also loads your shell profile, which can take seconds; since 0.16.1 codemode no longer makes that call itself for a script that does not use `TMPDIR`, and the first script of a fresh session (two reads) went from 5.4–9.6 s to 0.7–1.2 s.
 
 The same tasks, with and without the plugin ([`node scripts/savings.ts`](scripts/savings.ts), 2026-10-06, Claude Code 2.1.292, claude-opus-5-5, 3 runs per side after one discarded warm-up, medians over all-correct runs, the prompt never naming codemode):
 
@@ -92,7 +102,7 @@ sequenceDiagram
 
 ## Requirements
 
-- Claude Code with mods support (tested on 2.1.291 and 2.1.292; the mods API is early access).
+- Claude Code with mods support (first tested on 2.1.291, last on 2.1.354; the mods API is early access).
 - Node.js 22.19 or newer (tested on Node 26). The child starts with the first `node` on your `PATH`, which a project that switches Node versions may point at an older one; below 22.19 the codemode run fails with one line naming the version and path it found. Set the `nodePath` plugin option to a newer node to start the child with it instead.
 - `bash` and `curl`, for the nudge hooks: a fact at session start, and one after two separate read-only calls in a row, that the next batch belongs in one codemode script. Their binary is downloaded from the pinned release the first time a hook runs and checked against its `.sha256`; on another platform, or with no network, they stay silent and codemode works as before.
 - On Linux, the confinement launcher. The install script installs it, and after a plugin update a session-start hook installs the new version in the background. A download is installed only when its `.sha256` matches and `gh attestation verify --bundle` accepts the build provenance that this repository's release workflow signed at that tag (needs `bash`, `curl`, `gh` and `timeout`, with no login). Without `gh`, when that check cannot run (as on a `PATH` with no `timeout` to bound it), or when the checked binary does not run on the machine, `bin/codemode-launcher-shim install` builds the launcher with `cargo` instead; a download that fails the check is refused.
@@ -159,8 +169,9 @@ In a script:
 | `await tools.ReadMcpResourceDirTool({ server, uri })` | Lists the resources under an MCP resource directory; resolves to the list. |
 | `await tools.WebFetch({ url, prompt, offset? })` | Fetches a web page and answers the prompt about it; resolves to the answer. |
 | `await tools.WebSearch({ query, allowed_domains?, blocked_domains? })` | Searches the web; the domain lists are arrays of strings; resolves to the results. |
-| `await tools.mcp__server__tool(args)` / `await tools["mcp__server__tool"](args)` | Calls an MCP tool by its full name; resolves to its text. A call to a tool the script's tool list lacks, such as one of a server that connects while the script runs, waits up to 15 seconds for the session to list it, then runs under the same permission check as any call. It is rejected at once when its server is connected and shows another tool but not this one, which holds only for a name of the shape `mcp__<server>__<tool>` with no further `__`, and rejected after 15 seconds, naming the tool, when it never appears. A hidden tool is rejected in both ways: at once when its server shows another tool, after 15 seconds otherwise. `await api('<server or tool name>')` or `await api({ query })` answers the connected tools that match, with their descriptions, and `ALL_TOOLS` lists them all. |
-| `TMPDIR` | The Bash tool's temporary directory, as a string, for building file paths by interpolation instead of writing `$TMPDIR`. It is `undefined` when it could not be read, for instance when the session does not allow the mod's own `printenv TMPDIR` call (see Permissions above); a script may still declare its own `TMPDIR`. |
+| `await tools.mcp__server__tool(args)` / `await tools["mcp__server__tool"](args)` | Calls an MCP tool by its full name; resolves to its text. A call to a tool the script's tool list lacks, such as one of a server that connects while the script runs, waits up to 15 seconds for the session to list it, then runs under the same permission check as any call. It is rejected at once when its server is connected and shows another tool but not this one, which holds only for a name of the shape `mcp__<server>__<tool>` with no further `__`, and rejected after 15 seconds, naming the tool, when it never appears. A hidden tool is rejected in both ways: at once when its server shows another tool, after 15 seconds otherwise. |
+| `TMPDIR` | The Bash tool's temporary directory, as a string, for building file paths by interpolation instead of writing `$TMPDIR`. It is `undefined` when it could not be read, for instance when the session does not allow the mod's own `printenv TMPDIR` call (see Permissions above) or when the script builds the name (`'TMP' + 'DIR'`) instead of writing it; a script may still declare its own `TMPDIR`. |
+| `await api('<server or tool name>')` / `await api({ query })` | Answers the connected tools that match, with their descriptions; `ALL_TOOLS` lists them all. A tool's parameters are not in the answer. |
 | `text(value)` / `console.log(value)` | Adds to the output that returns to the model. |
 
 The script is the body of an async function, so top-level `await` works. `return` and `exit()` end the script; only what it prints with `text()` or `console.log()` comes back. Scripts time out after 120 seconds. Every `tools.*` call is first checked against the session's permission mode and rules through the engine's verdict, so `Write` and `Edit` follow `acceptEdits`, allow rules and deny rules; a call the verdict does not allow, one that would ask included, never runs, and the refusal reaches the script as a rejection; for `ask` it adds that the call did not run and may be made directly, outside codemode, where the session's permission mode decides it (an MCP tool first needs ToolSearch `select:<name>`, and a refused Bash call also gets a note on what is refused there and the rewrite of each: a shell variable, loop or `$(…)` moves to JavaScript, a relative path after a `cd` becomes an absolute path, a redirection into a project file becomes `tools.Write`, and git in another checkout or a command no allow rule covers is the direct call; pipes, `&&` and redirections such as `2>&1` are fine). The `askDialog` option changes that for `ask` only.
@@ -252,7 +263,7 @@ Decisions and open work live in [`docs/`](docs/index.md): the [constitution](doc
 ## Roadmap
 
 - Every built-in tool and the Agent tool as typed `tools.*`.
-- `store()` / `load()`, tool search, and parity with Pi's lower-case names.
+- `store()` / `load()`, and parity with Pi's lower-case names.
 - Re-measure the task savings at five or more runs per side once the rate window allows ([issue 0005](docs/issues/0005-benchmarks-show-the-bridge-overhead-and-the-token-turn-and-time-savings-of-codemode-per-task.md)).
 
 ## Credits

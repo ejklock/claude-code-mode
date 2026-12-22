@@ -2,7 +2,7 @@
 type: Issue
 title: One command releases the plugin, and main moves only after the release is published
 description: One local command replaces the hand-made version bump, its pull request and the tag; the release workflow checks the tagged commit instead of running the tests again.
-status: open
+status: closed
 timestamp: 2026-12-22T02:36:28Z
 ---
 
@@ -32,3 +32,13 @@ timestamp: 2026-12-22T02:36:28Z
 - A2: when CI is not green, the tag exists or the release run fails, the command exits 1 with a line that says what to do, and `main` on the remote is unchanged.
 - A3: `scripts/release.sh --dry-run minor` prints the version change and pushes nothing.
 - A4: the release workflow refuses a tagged commit that changes anything but the version, whose parent is not on `main`, or whose parent has no successful CI run.
+
+### Outcome
+
+Released 0.16.1 on 2026-12-22 with `bash scripts/release.sh patch`, the first real release made by the command.
+
+- A1: tag `v0.16.1` is on commit `82a05e2`, whose parent `6e68384` had green CI and which changes only the version, in 9 files. The command exited 0 with `main` at that commit after the release was published with its 12 assets; the release run took 1 min 33 s.
+- A2 and A4: proved by `test/node/release.spec.ts`, not by a real failure on GitHub.
+- A3: `bash scripts/release.sh --dry-run patch` printed the nine version changes before the release.
+
+Not verified: the command on macOS bash 3.2.
